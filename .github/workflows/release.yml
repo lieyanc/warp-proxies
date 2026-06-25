@@ -59,6 +59,7 @@ jobs:
         with:
           name: warp-proxies-${{ matrix.goos }}-${{ matrix.goarch }}
           path: warp-proxies-${{ matrix.goos }}-${{ matrix.goarch }}
+          retention-days: 3
 
   release:
     needs: build
