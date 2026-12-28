@@ -2,7 +2,7 @@
 
 多账户 Cloudflare WARP 代理服务，单二进制文件，内置 Web 管理面板。
 
-基于 [sing-box](https://github.com/SagerNet/sing-box) 引擎，通过 WireGuard 隧道提供 SOCKS5 和 HTTP 代理，支持多 WARP 账户自动注册、负载均衡和随机轮换。
+基于 [sing-box](https://github.com/SagerNet/sing-box) v1.14 引擎，默认通过 **Cloudflare WARP MASQUE（HTTP/3 QUIC + HTTP/2 TCP 自动回退）** 隧道提供 SOCKS5 和 HTTP 代理（同时向后兼容 WireGuard 顶层 Endpoint 账户并支持一键升级至 MASQUE），支持多账户自动注册、负载均衡和随机轮换。
 
 ## 特性
 
@@ -59,7 +59,7 @@ make build-linux     # Linux amd64
 make build-linux-arm64  # Linux arm64
 ```
 
-> 需要 Go 1.23+，构建标签：`with_wireguard,with_gvisor,with_clash_api`
+> 需要 Go 1.26+，构建标签：`with_wireguard,with_gvisor,with_clash_api`
 
 ### 运行
 
@@ -94,6 +94,7 @@ make build-linux-arm64  # Linux arm64
   "web_addr": ":9090",
   "web_user": "admin",
   "web_pass": "admin",
+  "log_level": "info",
   "rotation_mode": "urltest",
   "fixed_account_id": "",
   "urltest_url": "https://www.gstatic.com/generate_204",
@@ -111,6 +112,7 @@ make build-linux-arm64  # Linux arm64
 | `socks_port` / `http_port` | 代理端口 |
 | `proxy_user` / `proxy_pass` | 代理认证（留空则无认证） |
 | `web_addr` / `web_user` / `web_pass` | WebUI 地址和 Basic Auth 凭据 |
+| `log_level` | sing-box 日志级别：`info` / `debug` / `warn` / `error` |
 | `rotation_mode` | 轮换模式：`urltest`（延迟最优）、`random`（随机切换）、`roundrobin`（每连接轮询）或 `fixed`（固定出站） |
 | `fixed_account_id` | `fixed` 模式使用的账户 ID；留空时使用第一个可用账户 |
 | `urltest_*` | URLTest 相关参数（测试地址、间隔秒数、容差 ms） |
@@ -130,11 +132,14 @@ GET /api/status
 ### 账户管理
 
 ```
-GET    /api/accounts            # 列出所有账户
-POST   /api/accounts            # 注册新账户  {"name":"", "endpoint":"", "endpoint_port":0}
-POST   /api/accounts/batch      # 批量注册    {"count":5}
-PATCH  /api/accounts/{id}       # 更新账户    {"name":"", "enabled":true, "endpoint":""}
-DELETE /api/accounts/{id}       # 删除账户
+GET    /api/accounts             # 列出所有账户
+POST   /api/accounts             # 注册新账户  {"name":"", "protocol":"masque", "endpoint":"", "endpoint_port":443, "sni":""}
+POST   /api/accounts/batch       # 批量注册    {"count":5, "protocol":"masque"}
+POST   /api/accounts/gool        # 创建 Gool 隧道对（MASQUE-in-MASQUE）
+POST   /api/accounts/{id}/enroll # 将已有 WireGuard 账户原地升级为 MASQUE
+PATCH  /api/accounts/{id}        # 更新账户    {"name":"", "enabled":true, "endpoint":"", "endpoint_port":443, "sni":""}
+DELETE /api/accounts/{id}        # 删除账户
+GET    /api/accounts/{id}/ip     # 直连 1.1.1.1 独立检测该节点出口 IP（零 DNS 依赖）
 ```
 
 ### 设置
