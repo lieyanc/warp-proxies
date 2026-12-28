@@ -145,8 +145,10 @@ input::placeholder{color:var(--text3)}
 .log-line-warn{color:#f59e0b}
 .log-line-info{color:var(--text)}
 
-/* Gool badge */
+/* Gool & Protocol badges */
 .badge-gool{display:inline-block;padding:1px 6px;border-radius:4px;font-size:10px;font-weight:700;background:rgba(168,85,247,.15);color:#a855f7;border:1px solid rgba(168,85,247,.25);margin-left:4px;vertical-align:middle}
+.badge-masque{display:inline-block;padding:1px 6px;border-radius:4px;font-size:10px;font-weight:700;background:rgba(16,185,129,.14);color:var(--green);border:1px solid rgba(16,185,129,.28);margin-left:4px;vertical-align:middle}
+.badge-wg{display:inline-block;padding:1px 6px;border-radius:4px;font-size:10px;font-weight:700;background:rgba(245,158,11,.14);color:#f59e0b;border:1px solid rgba(245,158,11,.28);margin-left:4px;vertical-align:middle}
 .row-outer{opacity:0.55}
 
 /* Responsive */
@@ -256,8 +258,10 @@ input::placeholder{color:var(--text3)}
   <div class="modal">
     <h3>Register WARP Account</h3>
     <div class="form-row"><label>Name</label><input id="addName" placeholder="auto"></div>
-    <div class="form-row"><label>Endpoint</label><input id="addEndpoint" placeholder="engage.cloudflareclient.com"></div>
-    <div class="form-row"><label>Port</label><input id="addPort" type="number" value="2408"></div>
+    <div class="form-row"><label>Protocol</label><select id="addProtocol" onchange="syncProtocolDefaults('add')"><option value="masque" selected>MASQUE (Recommended)</option><option value="wireguard">WireGuard (Legacy)</option></select></div>
+    <div class="form-row"><label>Endpoint</label><input id="addEndpoint" placeholder="162.159.198.1 (auto)"></div>
+    <div class="form-row"><label>Port</label><input id="addPort" type="number" value="443"></div>
+    <div class="form-row" id="addSniRow"><label>SNI</label><input id="addSni" placeholder="consumer-masque.cloudflareclient.com"></div>
     <div class="btn-row">
       <button onclick="closeModals()">Cancel</button>
       <button class="primary" onclick="createAccount()">Register</button>
@@ -269,8 +273,10 @@ input::placeholder{color:var(--text3)}
   <div class="modal">
     <h3>Batch Register</h3>
     <div class="form-row"><label>Count</label><input id="batchCount" type="number" value="3" min="1" max="20"></div>
-    <div class="form-row"><label>Endpoint</label><input id="batchEndpoint" placeholder="engage.cloudflareclient.com"></div>
-    <div class="form-row"><label>Port</label><input id="batchPort" type="number" value="2408"></div>
+    <div class="form-row"><label>Protocol</label><select id="batchProtocol" onchange="syncProtocolDefaults('batch')"><option value="masque" selected>MASQUE (Recommended)</option><option value="wireguard">WireGuard (Legacy)</option></select></div>
+    <div class="form-row"><label>Endpoint</label><input id="batchEndpoint" placeholder="162.159.198.1 (auto)"></div>
+    <div class="form-row"><label>Port</label><input id="batchPort" type="number" value="443"></div>
+    <div class="form-row" id="batchSniRow"><label>SNI</label><input id="batchSni" placeholder="consumer-masque.cloudflareclient.com"></div>
     <div class="btn-row">
       <button onclick="closeModals()">Cancel</button>
       <button class="primary" onclick="batchCreate()">Register</button>
@@ -283,8 +289,10 @@ input::placeholder{color:var(--text3)}
     <h3>Create Gool Pair (WARP-in-WARP)</h3>
     <p style="font-size:12px;color:var(--text2);margin-bottom:16px">Creates an outer + inner account pair. The inner account routes through the outer tunnel for a different exit IP.</p>
     <div class="form-row"><label>Name</label><input id="goolName" placeholder="e.g. jp1"></div>
-    <div class="form-row"><label>Endpoint</label><input id="goolEndpoint" placeholder="engage.cloudflareclient.com"></div>
-    <div class="form-row"><label>Port</label><input id="goolPort" type="number" value="2408"></div>
+    <div class="form-row"><label>Protocol</label><select id="goolProtocol" onchange="syncProtocolDefaults('gool')"><option value="masque" selected>MASQUE (Recommended)</option><option value="wireguard">WireGuard (Legacy)</option></select></div>
+    <div class="form-row"><label>Endpoint</label><input id="goolEndpoint" placeholder="162.159.198.1 (auto)"></div>
+    <div class="form-row"><label>Port</label><input id="goolPort" type="number" value="443"></div>
+    <div class="form-row" id="goolSniRow"><label>SNI</label><input id="goolSni" placeholder="consumer-masque.cloudflareclient.com"></div>
     <div class="btn-row">
       <button onclick="closeModals()">Cancel</button>
       <button class="primary" onclick="createGoolPair()">Create</button>
@@ -297,6 +305,7 @@ input::placeholder{color:var(--text3)}
     <h3>Settings</h3>
     <div class="setting-grid">
       <label>Proxy Host</label><input id="setProxyHost" placeholder="127.0.0.1">
+      <label>Log Level</label><select id="setLogLevel"><option value="info">info</option><option value="debug">debug</option><option value="warn">warn</option><option value="error">error</option></select>
       <label>Fixed Account</label><select id="setFixedAccount"></select>
       <label>URLTest URL</label><input id="setUrl">
       <label>URLTest Interval (s)</label><input id="setInterval" type="number">
@@ -318,6 +327,7 @@ input::placeholder{color:var(--text3)}
     <input type="hidden" id="editId">
     <div class="form-row"><label>Endpoint</label><input id="editEndpoint"></div>
     <div class="form-row"><label>Port</label><input id="editPort" type="number"></div>
+    <div class="form-row" id="editSniRow"><label>SNI</label><input id="editSni" placeholder="consumer-masque.cloudflareclient.com"></div>
     <div class="btn-row">
       <button onclick="closeModals()">Cancel</button>
       <button class="primary" onclick="saveEndpoint()">Save</button>
@@ -515,9 +525,13 @@ async function refresh() {
     tbody.innerHTML = accounts.map(a => {
       const isOuter = outerIDs.has(a.id);
       const isInner = !!a.gool_outer_id;
+      const proto = a.protocol || 'wireguard';
+      const protoBadge = proto === 'masque'
+        ? '<span class="badge-masque">MASQUE</span>'
+        : '<span class="badge-wg">WG</span>';
       if (isOuter) {
         return `<tr class="row-outer">
-          <td>${esc(a.name)} <span style="color:var(--text3);font-size:11px">[outer tunnel]</span></td>
+          <td>${esc(a.name)} ${protoBadge} <span style="color:var(--text3);font-size:11px">[outer tunnel]</span></td>
           <td>${esc(a.endpoint)}:${a.endpoint_port}</td>
           <td>${esc(a.ipv4)}</td>
           <td style="color:var(--text3)">-</td>
@@ -525,9 +539,12 @@ async function refresh() {
           <td class="actions"><span style="font-size:11px;color:var(--text3)">managed by inner</span></td>
         </tr>`;
       }
-      const nameCell = isInner
+      const nameCell = (isInner
         ? `${esc(a.name)} <span class="badge-gool">GOOL</span>`
-        : esc(a.name);
+        : esc(a.name)) + ' ' + protoBadge;
+      const upgradeBtn = proto !== 'masque'
+        ? `<button class="primary" onclick="enrollMASQUE('${a.id}',this)" title="Upgrade this account to MASQUE">→ MASQUE</button>`
+        : '';
       return `<tr>
         <td>${nameCell}</td>
         <td>${esc(a.endpoint)}:${a.endpoint_port}</td>
@@ -535,10 +552,11 @@ async function refresh() {
         <td id="ip-${a.id}" style="font-family:'SF Mono',Consolas,monospace;font-size:12px">${ipCache[a.id] ? esc(ipCache[a.id]) : '<span style="color:var(--text3)">-</span>'}</td>
         <td class="${a.enabled ? 'enabled' : 'disabled'}">${a.enabled ? 'Enabled' : 'Disabled'}</td>
         <td class="actions">
+          ${upgradeBtn}
           <button onclick="toggleAccount('${a.id}', ${!a.enabled})">${a.enabled ? 'Disable' : 'Enable'}</button>
-          <button onclick="editEndpoint('${a.id}','${esc(a.endpoint)}',${a.endpoint_port})">Endpoint</button>
+          <button onclick="editEndpoint('${a.id}','${escAttr(a.endpoint)}',${a.endpoint_port},'${escAttr(a.sni || '')}','${escAttr(proto)}')">Endpoint</button>
           <button onclick="checkIP('${a.id}',this)" ${a.enabled ? '' : 'disabled'}>IP</button>
-          <button class="danger" onclick="deleteAccount('${a.id}','${esc(a.name)}',${isInner})">Delete</button>
+          <button class="danger" onclick="deleteAccount('${a.id}','${escAttr(a.name)}',${isInner})">Delete</button>
         </td>
       </tr>`;
     }).join('');
@@ -580,18 +598,38 @@ async function restartEngine() {
   } catch (e) { if (e.message !== 'unauthorized') toast(e.message, 'error'); }
 }
 
-function showAddModal() { document.getElementById('addModal').classList.add('show'); }
-function showBatchModal() { document.getElementById('batchModal').classList.add('show'); }
-function showGoolModal() { document.getElementById('goolModal').classList.add('show'); }
+function syncProtocolDefaults(prefix) {
+  const proto = document.getElementById(prefix + 'Protocol').value;
+  const ep = document.getElementById(prefix + 'Endpoint');
+  const port = document.getElementById(prefix + 'Port');
+  const sniRow = document.getElementById(prefix + 'SniRow');
+  if (proto === 'wireguard') {
+    ep.placeholder = 'engage.cloudflareclient.com';
+    if (!port.value || port.value === '443') port.value = '2408';
+    if (sniRow) sniRow.style.display = 'none';
+  } else {
+    ep.placeholder = '162.159.198.1 (auto)';
+    if (!port.value || port.value === '2408') port.value = '443';
+    if (sniRow) sniRow.style.display = '';
+  }
+}
+
+function showAddModal() { syncProtocolDefaults('add'); document.getElementById('addModal').classList.add('show'); }
+function showBatchModal() { syncProtocolDefaults('batch'); document.getElementById('batchModal').classList.add('show'); }
+function showGoolModal() { syncProtocolDefaults('gool'); document.getElementById('goolModal').classList.add('show'); }
 
 async function createGoolPair() {
   const name = document.getElementById('goolName').value.trim();
   if (!name) { toast('Name is required', 'error'); return; }
+  const protocol = document.getElementById('goolProtocol').value;
+  const defaultPort = protocol === 'wireguard' ? 2408 : 443;
   try {
     const body = {
       name,
+      protocol,
       endpoint: document.getElementById('goolEndpoint').value,
-      endpoint_port: parseInt(document.getElementById('goolPort').value) || 2408,
+      endpoint_port: parseInt(document.getElementById('goolPort').value) || defaultPort,
+      sni: document.getElementById('goolSni').value,
     };
     toast('Registering gool pair...');
     closeModals();
@@ -606,6 +644,7 @@ async function showSettingsModal() {
   try {
     const [s, accounts] = await Promise.all([api('/api/settings'), api('/api/accounts')]);
     document.getElementById('setProxyHost').value = s.proxy_host;
+    document.getElementById('setLogLevel').value = s.log_level || 'info';
     const select = document.getElementById('setFixedAccount');
     select.innerHTML = fixedAccountOptions(accounts, s.fixed_account_id || '');
     select.disabled = getSelectableFixedAccounts(accounts).length === 0;
@@ -620,11 +659,15 @@ async function showSettingsModal() {
 }
 
 async function createAccount() {
+  const protocol = document.getElementById('addProtocol').value;
+  const defaultPort = protocol === 'wireguard' ? 2408 : 443;
   try {
     const body = {
       name: document.getElementById('addName').value,
+      protocol,
       endpoint: document.getElementById('addEndpoint').value,
-      endpoint_port: parseInt(document.getElementById('addPort').value) || 2408,
+      endpoint_port: parseInt(document.getElementById('addPort').value) || defaultPort,
+      sni: document.getElementById('addSni').value,
     };
     await api('/api/accounts', { method: 'POST', body: JSON.stringify(body) });
     toast('Account registered — restart engine to apply');
@@ -635,11 +678,15 @@ async function createAccount() {
 }
 
 async function batchCreate() {
+  const protocol = document.getElementById('batchProtocol').value;
+  const defaultPort = protocol === 'wireguard' ? 2408 : 443;
   try {
     const body = {
       count: parseInt(document.getElementById('batchCount').value),
+      protocol,
       endpoint: document.getElementById('batchEndpoint').value,
-      endpoint_port: parseInt(document.getElementById('batchPort').value) || 2408,
+      endpoint_port: parseInt(document.getElementById('batchPort').value) || defaultPort,
+      sni: document.getElementById('batchSni').value,
     };
     toast('Batch registration started...');
     closeModals();
@@ -648,6 +695,24 @@ async function batchCreate() {
     setPendingRestart(true);
     setTimeout(refresh, 1500);
   } catch (e) { if (e.message !== 'unauthorized') toast(e.message, 'error'); }
+}
+
+async function enrollMASQUE(id, btn) {
+  if (!confirm('Upgrade this account to MASQUE (HTTP/3 + HTTP/2)?\nA new ECDSA P-256 key will be enrolled with Cloudflare.')) return;
+  btn.disabled = true;
+  const orig = btn.textContent;
+  btn.textContent = '...';
+  try {
+    await api(`/api/accounts/${id}/enroll`, { method: 'POST', body: JSON.stringify({}) });
+    toast('Upgraded to MASQUE — restart engine to apply');
+    setPendingRestart(true);
+    refresh();
+  } catch (e) {
+    if (e.message !== 'unauthorized') toast(e.message, 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
 }
 
 async function deleteAccount(id, name, isGoolInner) {
@@ -671,10 +736,12 @@ async function toggleAccount(id, enabled) {
   } catch (e) { if (e.message !== 'unauthorized') toast(e.message, 'error'); }
 }
 
-function editEndpoint(id, ep, port) {
+function editEndpoint(id, ep, port, sni, proto) {
   document.getElementById('editId').value = id;
   document.getElementById('editEndpoint').value = ep;
   document.getElementById('editPort').value = port;
+  document.getElementById('editSni').value = sni || '';
+  document.getElementById('editSniRow').style.display = proto === 'masque' ? '' : 'none';
   document.getElementById('editEndpointModal').classList.add('show');
 }
 
@@ -685,6 +752,9 @@ async function saveEndpoint() {
       endpoint: document.getElementById('editEndpoint').value,
       endpoint_port: parseInt(document.getElementById('editPort').value),
     };
+    if (document.getElementById('editSniRow').style.display !== 'none') {
+      body.sni = document.getElementById('editSni').value;
+    }
     await api(`/api/accounts/${id}`, { method: 'PATCH', body: JSON.stringify(body) });
     toast('Endpoint updated — restart engine to apply');
     setPendingRestart(true);
@@ -701,6 +771,7 @@ async function saveSettings() {
       : 'urltest';
     const body = {
       proxy_host: document.getElementById('setProxyHost').value,
+      log_level: document.getElementById('setLogLevel').value,
       rotation_mode: activeMode,
       fixed_account_id: document.getElementById('setFixedAccount').value,
       urltest_url: document.getElementById('setUrl').value,
@@ -743,10 +814,12 @@ async function checkIP(id, btn) {
   btn.textContent = '...';
   try {
     const data = await api(`/api/accounts/${id}/ip`);
-    ipCache[id] = data.ip;
+    const label = data.loc ? `${data.ip} (${data.loc})` : data.ip;
+    ipCache[id] = label;
     const cell = document.getElementById('ip-' + id);
-    if (cell) cell.textContent = data.ip;
-    toast('IP: ' + data.ip);
+    if (cell) cell.textContent = label;
+    const warpTag = data.warp ? ` [warp=${data.warp}]` : '';
+    toast('IP: ' + label + warpTag);
   } catch(e) {
     if (e.message !== 'unauthorized') toast(e.message, 'error');
   } finally {

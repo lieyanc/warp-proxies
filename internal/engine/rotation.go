@@ -9,6 +9,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/protocol/group"
+	N "github.com/sagernet/sing/common/network"
 )
 
 type Rotator struct {
@@ -99,11 +100,7 @@ func (r *Rotator) Mode() string {
 }
 
 // SwitchMode switches the selected outbound at runtime for selector-backed modes.
-// For "urltest": select "auto" in the selector.
-// For "random": select a random individual wg tag.
-// For "fixed": select the first provided wg tag.
-// "roundrobin" is not handled here; it requires an engine restart.
-func SwitchMode(outboundMgr adapter.OutboundManager, mode string, wgTags []string) bool {
+func SwitchMode(outboundMgr adapter.OutboundManager, mode string, tags []string) bool {
 	proxyOut, ok := outboundMgr.Outbound("proxy")
 	if !ok {
 		return false
@@ -118,15 +115,15 @@ func SwitchMode(outboundMgr adapter.OutboundManager, mode string, wgTags []strin
 	case "urltest":
 		return selector.SelectOutbound("auto")
 	case "random":
-		if len(wgTags) == 0 {
+		if len(tags) == 0 {
 			return false
 		}
-		return selector.SelectOutbound(wgTags[rand.IntN(len(wgTags))])
+		return selector.SelectOutbound(tags[rand.IntN(len(tags))])
 	case "fixed":
-		if len(wgTags) == 0 {
+		if len(tags) == 0 {
 			return false
 		}
-		return selector.SelectOutbound(wgTags[0])
+		return selector.SelectOutbound(tags[0])
 	}
 	return false
 }
@@ -136,8 +133,8 @@ func GetCurrentOutbound(outboundMgr adapter.OutboundManager) string {
 	if !ok {
 		return ""
 	}
-	if grp, ok := proxyOut.(adapter.OutboundGroup); ok {
-		return grp.Now()
+	if tag := group.RealTag(proxyOut, N.NetworkTCP); tag != "" {
+		return tag
 	}
 	return proxyOut.Tag()
 }

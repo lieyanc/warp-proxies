@@ -41,6 +41,7 @@ func (s *Server) ListenAndServe() error {
 	apiMux.HandleFunc("POST /api/accounts/gool", s.handler.CreateGoolPair)
 	apiMux.HandleFunc("DELETE /api/accounts/{id}", s.handler.DeleteAccount)
 	apiMux.HandleFunc("PATCH /api/accounts/{id}", s.handler.UpdateAccount)
+	apiMux.HandleFunc("POST /api/accounts/{id}/enroll", s.handler.EnrollAccountMASQUE)
 	apiMux.HandleFunc("GET /api/accounts/{id}/ip", s.handler.CheckAccountIP)
 	apiMux.HandleFunc("GET /api/settings", s.handler.GetSettings)
 	apiMux.HandleFunc("PUT /api/settings", s.handler.UpdateSettings)

@@ -53,6 +53,7 @@ func (s *Store) load() error {
 	if err := json.Unmarshal(data, &s.settings); err != nil {
 		return err
 	}
+	s.settings.LogLevel = NormalizeLogLevel(s.settings.LogLevel)
 	return nil
 }
 

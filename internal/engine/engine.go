@@ -13,10 +13,11 @@ import (
 )
 
 // buildEngineContext creates a sing-box context that includes our custom
-// RoundRobin outbound type in addition to all built-in types.
+// MASQUE and RoundRobin outbound types in addition to all built-in types.
 func buildEngineContext() context.Context {
 	outRegistry := include.OutboundRegistry()
 	RegisterRoundRobin(outRegistry)
+	RegisterMASQUE(outRegistry)
 	return box.Context(
 		context.Background(),
 		include.InboundRegistry(),
@@ -24,6 +25,7 @@ func buildEngineContext() context.Context {
 		include.EndpointRegistry(),
 		include.DNSTransportRegistry(),
 		include.ServiceRegistry(),
+		include.CertificateProviderRegistry(),
 	)
 }
 
