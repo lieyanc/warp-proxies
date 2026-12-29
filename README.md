@@ -2,13 +2,13 @@
 
 多账户 Cloudflare WARP 代理服务，单二进制文件，内置基于 `shadcn/ui`（Base UI + Tailwind CSS v4）的 Web 管理面板与统一 Go OTA 自更新能力。
 
-纯 Go 自研 **Cloudflare WARP MASQUE（HTTP/3 QUIC + HTTP/2 TCP 自动回退）** 引擎（不依赖 sing-box），内置用户态 gVisor TCP/IP 协议栈与 SOCKS5 / HTTP(S) 混合代理入站，支持多账户自动注册、Gool（MASQUE-in-MASQUE）嵌套、负载均衡与轮换。
+纯 Go 自研 **Cloudflare WARP MASQUE（HTTP/3 QUIC + HTTP/2 TCP 自动回退）** 引擎（不依赖 sing-box），内置用户态 gVisor TCP/IP 协议栈与 SOCKS5 / HTTP(S) 混合代理入站，支持多账户自动注册、负载均衡与轮换。
 
 ## 特性
 
 - **零 sing-box 依赖** — 纯 Go 实现 MASQUE 隧道、SOCKS5（TCP + UDP ASSOCIATE）与 HTTP/HTTPS 混合代理、隧道内 DNS（1.1.1.1）与多节点调度，静态单二进制更轻量
 - **一键注册** — 通过 WebUI 或 API 直接注册并自动 Enroll Cloudflare WARP MASQUE 账户（已有旧 WireGuard 账户支持一键升级至 MASQUE）
-- **多账户 & Gool 管理** — 支持批量创建、Gool 双层嵌套（MASQUE-in-MASQUE）、启用/禁用、删除与单节点独立出口 IP 检测
+- **多账户管理** — 支持批量创建、启用、停用、删除与单节点独立出口 IP 检测
 - **双协议代理** — 同时提供 SOCKS5 和 HTTP/HTTPS（支持自动识别 SOCKS5）代理入站，支持账密认证
 - **轮换模式** — `urltest` 自动延迟测试选优 / `random` 定时随机切换 / `roundrobin` 每连接轮询 / `fixed` 固定出站
 - **现代 Web 管理面板** — 内嵌 React 19 + Tailwind CSS v4 + `@base-ui/react` + `shadcn/ui` 控制台，支持浅色/暗色/跟随系统主题、`⌘K` 命令面板、顶栏 OTA 状态胶囊与 SSE 实时日志流
@@ -34,11 +34,13 @@ chmod +x start.sh
 
 新版仅支持 MASQUE 出站，已移除 Clash API。**首次升级请先替换安装目录里的旧版 `start.sh`**，旧版 WebUI 的更新按钮会直接调用本地脚本。新版脚本在停止服务前执行只读预检，发现不兼容配置就退出，原服务继续运行。
 
-1. 在旧版账户列表中，点击 **→ MASQUE** 迁移启用的 WireGuard 账户，或用 **Disable** 停用。迁移会更换 Cloudflare 上的设备密钥，原 WireGuard 配置会失效。Gool 应从内层账户操作，内外两层均需启用并已迁移。
+1. 在旧版账户列表中，点击 **→ MASQUE** 迁移启用的 WireGuard 账户，或用 **Disable** 停用。迁移会更换 Cloudflare 上的设备密钥，原 WireGuard 配置会失效。
 2. 如有客户端依赖 Clash API，请先调整客户端，再在旧版设置中把 `clash_api_port` 设为 `0`。仍需要该接口时请保留旧版。
 3. 运行新版 `./start.sh`。手动部署时可先将新程序另存为 `warp-proxies.new`，执行 `./warp-proxies.new -data ./data -check-upgrade`，通过后再替换旧程序。
 
-若已手动启动新版，概览和更新面板会提供迁移入口。前往 **Accounts** 选择 **Migrate to MASQUE** 或 **Retry pair**，重试只处理尚未迁移的节点。缺少外层时请停用或重建该组。账户修改后重启引擎生效。前往 **Settings → WebUI & Security** 可明确移除旧 Clash 配置。首次补齐旧配置时，原始设置备份为 `data/settings.pre-ota.json`，其中可能含密码，请妥善保管。
+旧版的双层隧道已移除。启动时会保留已有账户并停用原链路两端，防止它们自动成为独立出口。确认需要单独使用后，可逐个启用。启动和预检不会改写账户文件，下次保存账户变更时会移除旧关联。
+
+若已手动启动新版，概览和更新面板会提供迁移入口。前往 **Accounts** 选择 **Migrate to MASQUE** 完成单个账户的迁移。账户修改后重启引擎生效。前往 **Settings → WebUI & Security** 可明确移除旧 Clash 配置。首次补齐旧配置时，原始设置备份为 `data/settings.pre-ota.json`，其中可能含密码，请妥善保管。
 
 ### 手动下载
 
@@ -55,13 +57,14 @@ chmod +x warp-proxies
 ```bash
 git clone https://github.com/lieyanc/warp-proxies.git
 cd warp-proxies
+make test               # 构建前端并运行前端与 Go 测试
 make build              # 构建前端并编译当前平台单二进制
 make build-linux        # Linux amd64
 make build-linux-arm64  # Linux arm64
 make build-windows      # Windows amd64
 ```
 
-> 需要 Go 1.26+ 与 Node.js / pnpm（仅构建内嵌前端时需要，运行时单二进制零外部依赖）
+> 需要 Go 1.26+。构建和测试前端建议与 CI 一致，使用 Node.js 24 和 `web/package.json` 指定的 pnpm 12。运行时只需单个二进制文件。
 
 ### 运行
 
@@ -125,6 +128,17 @@ make build-windows      # Windows amd64
 | `urltest_*` / `random_interval` | 延迟测速与随机切换参数 |
 | `update.*` | 统一 OTA 更新策略（默认直连 GitHub CDN；`source: "proxy"` 时可填写自建 `FireRepoDownloader` 地址） |
 
+## 运行与重启
+
+- WARP 优先使用 HTTP/3。若握手或 CONNECT 请求失败，或 3 秒内未建好隧道，自动尝试同一端点的 HTTP/2，保留待发的首个 IP 包。隧道内 MTU 为 1280 字节，QUIC 初始 UDP 载荷为 1328 字节。
+- HTTP/2 回退成功并收到数据后，首次回退起 1 分钟内重新连接同一端点时优先使用 HTTP/2。若 TCP 连接失败、端点改变或超过 1 分钟后再重连，会重新尝试 HTTP/3。正常传输中的连接不会被定时切换。
+- 隧道内并行查询 A 和 AAAA。收到可用地址后，最多再等另一类回复 50 毫秒，超时得到的部分结果仅缓存 5 秒。指定地址族时只查询对应记录。
+- TCP 优先尝试 IPv4。若 250 毫秒后仍未连接，会并行尝试 IPv6 或同一地址族的备用地址。每个请求最多同时拨号两次，建立连接后只通过获选连接发送请求。UDP 每次只向一个目标地址发送。
+- 每条隧道在首次使用时创建 gVisor 协议栈。多个可选出口使用 `urltest` 时，启动后立即测速，每次最多并发探测 16 个出口。每轮结束后等待 `urltest_interval` 秒再开始下一轮，最短间隔为 5 秒。
+- 修改账户或代理设置后，在管理面板点击 **Restart Engine** 应用。重启会断开当前代理连接。引擎会先校验隧道配置并尝试绑定新端口，预检失败时继续使用原引擎。复用或交换原端口需要先释放监听，重新绑定失败时会尝试恢复上次成功的配置。
+- SOCKS5 与 HTTP 的非零监听端口不能相同。HTTP 代理的请求头上限为 64 KiB。管理 API 接收的 JSON 请求体上限为 1 MiB。
+- 账户页每页最多显示 50 条，搜索覆盖全部账户。实时日志订阅会先收到最近 1,000 行历史记录。面板日志单行超过 16 KiB 的部分会截断并标记，标准错误输出仍保留完整内容。
+
 ## 更新行为
 
 自动更新默认关闭。启用后，同渠道稳定版升级会自动安装。开发版和从 `dev` 切回 `stable` 的更新会先下载校验，等待点击 **Restart & Apply**。再次检查更新不会替换已暂存的版本。切换渠道、仓库或下载来源会清除旧的暂存包。
@@ -154,7 +168,6 @@ GET    /api/status               # 引擎与监听状态，upgrade_blocked 给�
 GET    /api/accounts             # 列出所有账户（脱敏）
 POST   /api/accounts             # 注册新 MASQUE 账户
 POST   /api/accounts/batch       # 批量注册（1-20）
-POST   /api/accounts/gool        # 创建 Gool 隧道对（MASQUE-in-MASQUE）
 POST   /api/accounts/{id}/enroll # 将已有旧 WireGuard 账户原地升级为 MASQUE
 PATCH  /api/accounts/{id}        # 更新账户（启用状态、Endpoint、SNI）
 DELETE /api/accounts/{id}        # 删除账户
@@ -170,6 +183,12 @@ POST   /api/update/apply         # 传入 version 和 pending 确认目标，需
 POST   /api/update/dismiss       # 忽略暂存的待安装更新
 GET    /api/logs                 # SSE 实时日志流
 ```
+
+`GET /api/status` 的 `mode`、`proxy_host`、`socks_port` 和 `http_port` 表示已保存的配置。`active_mode`、`active_tunnels`、`socks_addr` 和 `http_addr` 分别表示实际运行模式、可选出口数量和两个代理监听地址。空地址表示未监听。`pending_restart` 表示已保存的引擎配置或账户列表尚未应用。
+
+轮询时可比较 `accounts_revision`，仅在首次加载或版本值变化后重新请求 `GET /api/accounts`。服务进程重启也会生成新值。
+
+`POST /api/engine/restart` 等待引擎重启结束。成功返回 `200`，已有重启任务时返回 `409`，启动失败时返回 `500`。成功仅表示配置已应用，可用账户页的 **IP** 按钮进一步检查实际连通性。
 
 ## 项目结构
 
