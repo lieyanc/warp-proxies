@@ -50,7 +50,8 @@ const (
 )
 
 var (
-	githubBaseURL = "https://github.com"
+	githubBaseURL    = "https://github.com"
+	errPolicyChanged = errors.New("update policy changed")
 	// Embedded Ed25519 public key (64 hex chars). Leave empty until UPDATE_SIGNING_KEY
 	// is configured in GitHub Actions; when a .sig asset is present on a release,
 	// verification is always mandatory and rejects empty/mismatched keys.
@@ -94,20 +95,24 @@ type RestartHooks struct {
 }
 
 type Updater struct {
-	cfg     func() Config
-	dataDir func() string
-	logger  *slog.Logger
-	hooks   RestartHooks
+	cfg           func() Config
+	dataDir       func() string
+	logger        *slog.Logger
+	hooks         RestartHooks
+	client        *http.Client
+	policyChanged chan struct{}
 
 	mu     sync.RWMutex
 	status Status
 
-	bgCtx context.Context
+	bgCtx     context.Context
+	cancelRun context.CancelCauseFunc
+	automatic bool
 
 	pendingBinaryPath string
 	pendingTag        string
 	pendingHash       string
-	pendingConfig     Config
+	updateConfig      Config
 }
 
 type releaseManifest struct {
@@ -147,10 +152,12 @@ func New(
 		logger = slog.Default()
 	}
 	return &Updater{
-		cfg:     cfg,
-		dataDir: dataDir,
-		logger:  logger,
-		hooks:   hooks,
+		cfg:           cfg,
+		dataDir:       dataDir,
+		logger:        logger,
+		hooks:         hooks,
+		client:        newHTTPClient(),
+		policyChanged: make(chan struct{}, 1),
 		status: Status{
 			State:          "idle",
 			CurrentVersion: version.Version,
@@ -215,25 +222,41 @@ func sameFeed(a, b Config) bool {
 	return a.Channel == b.Channel && a.Source == b.Source && a.Repo == b.Repo && a.ProxyURL == b.ProxyURL
 }
 
-// PolicyChanged clears results for the previous channel, source or repository.
+// PolicyChanged invalidates the old feed and wakes the scheduler even when
+// it was disabled or sleeping on a long interval.
 func (u *Updater) PolicyChanged(previous Config) {
 	u.mu.Lock()
-	defer u.mu.Unlock()
-	if !sameFeed(previous, normalizeConfig(u.cfg())) && !isInstalling(u.status.State) {
+	current := normalizeConfig(u.cfg())
+	changed := !sameFeed(previous, current)
+	if isInstalling(u.status.State) {
+		if u.cancelRun != nil && (!sameFeed(u.updateConfig, current) || (u.automatic && !current.Enabled)) {
+			u.cancelRun(errPolicyChanged)
+		}
+	} else if changed {
 		u.clearPendingLocked()
+	}
+	u.mu.Unlock()
+	select {
+	case u.policyChanged <- struct{}{}:
+	default:
 	}
 }
 
-// StartUpdate reserves the run before returning so the HTTP response shows "checking".
-func (u *Updater) StartUpdate(expectedVersion string) {
-	if u.beginUpdate() {
-		go u.runUpdate(u.bgContext(), expectedVersion)
+// StartUpdate reserves the run before returning so an overlapping apply
+// cannot be acknowledged as a second successful request.
+func (u *Updater) StartUpdate(expectedVersion string) bool {
+	run := u.reserveUpdate(u.bgContext(), expectedVersion, false)
+	if run == nil {
+		return false
 	}
+	go run()
+	return true
 }
 
 func (u *Updater) ApplyPending(expectedVersion string) error {
+	parent := u.bgContext()
 	u.mu.Lock()
-	path, tag, expectedHash, cfg := u.pendingBinaryPath, u.pendingTag, u.pendingHash, u.pendingConfig
+	path, tag, expectedHash, cfg := u.pendingBinaryPath, u.pendingTag, u.pendingHash, u.updateConfig
 	if u.status.State != "ready" || path == "" {
 		u.mu.Unlock()
 		return errors.New("no pending update to apply")
@@ -250,9 +273,14 @@ func (u *Updater) ApplyPending(expectedVersion string) error {
 	u.status.State = "applying"
 	u.status.Progress = updateProgressApplying
 	u.pendingBinaryPath, u.pendingTag, u.pendingHash = "", "", ""
+	ctx, cancel := context.WithCancelCause(parent)
+	u.cancelRun, u.automatic = cancel, false
 	u.mu.Unlock()
 
-	go u.finishUpdate(u.bgContext(), cfg, path, tag, expectedHash)
+	go func() {
+		defer cancel(nil)
+		u.finishUpdate(ctx, cfg, path, tag, expectedHash)
+	}()
 	return nil
 }
 
@@ -269,12 +297,17 @@ func (u *Updater) clearPendingLocked() {
 		_ = os.Remove(u.pendingBinaryPath)
 	}
 	u.pendingBinaryPath, u.pendingTag, u.pendingHash = "", "", ""
-	u.pendingConfig = Config{}
+	u.updateConfig = Config{}
+	u.cancelRun = nil
 	u.status = Status{State: "idle"}
 }
 
 func (u *Updater) StartBackground(ctx context.Context) {
 	u.mu.Lock()
+	if u.bgCtx != nil {
+		u.mu.Unlock()
+		return
+	}
 	u.bgCtx = ctx
 	u.mu.Unlock()
 	u.logger.Info("update background checker started")
@@ -292,75 +325,84 @@ func (u *Updater) bgContext() context.Context {
 }
 
 func (u *Updater) loop(ctx context.Context) {
+	defer u.client.CloseIdleConnections()
+	cfg := normalizeConfig(u.cfg())
 	timer := time.NewTimer(30 * time.Second)
 	defer timer.Stop()
-	select {
-	case <-timer.C:
-	case <-ctx.Done():
-		return
+	if !cfg.Enabled {
+		timer.Stop()
 	}
-
-	u.checkAndUpdate(ctx)
 	for {
-		cfg := normalizeConfig(u.cfg())
-		interval := time.Duration(cfg.CheckInterval) * time.Second
-		if interval < time.Minute {
-			interval = time.Minute
-		}
-		timer.Reset(interval)
 		select {
-		case <-timer.C:
-			u.checkAndUpdate(ctx)
 		case <-ctx.Done():
 			return
+		case <-u.policyChanged:
+			if cfg == normalizeConfig(u.cfg()) {
+				continue // already observed this change after the preceding check
+			}
+		case <-timer.C:
+			u.checkAndUpdate(ctx)
 		}
+		next := normalizeConfig(u.cfg())
+		switch {
+		case !next.Enabled:
+			timer.Stop()
+		case !cfg.Enabled || !sameFeed(cfg, next):
+			timer.Reset(30 * time.Second)
+		default:
+			timer.Reset(max(time.Minute, time.Duration(next.CheckInterval)*time.Second))
+		}
+		cfg = next
 	}
 }
 
 func (u *Updater) checkAndUpdate(ctx context.Context) {
-	cfg := normalizeConfig(u.cfg())
-	if cfg.Enabled {
-		u.performUpdate(ctx)
+	if run := u.reserveUpdate(ctx, "", true); run != nil {
+		run()
 	}
 }
 
-func (u *Updater) performUpdate(ctx context.Context) {
-	if u.beginUpdate() {
-		u.runUpdate(ctx, "")
-	}
-}
-
-func (u *Updater) beginUpdate() bool {
+func (u *Updater) reserveUpdate(parent context.Context, expectedVersion string, automatic bool) func() {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if isActiveState(u.status.State) {
-		return false
+	cfg := normalizeConfig(u.cfg())
+	if parent.Err() != nil || isActiveState(u.status.State) || (automatic && !cfg.Enabled) {
+		return nil
 	}
+	ctx, cancel := context.WithCancelCause(parent)
+	u.cancelRun, u.automatic, u.updateConfig = cancel, automatic, cfg
 	u.status = Status{State: "checking", Progress: updateProgressChecking}
-	return true
+	return func() {
+		defer cancel(nil)
+		u.runUpdate(ctx, cfg, expectedVersion)
+	}
 }
 
-func (u *Updater) runUpdate(ctx context.Context, expectedVersion string) {
-	cfg := normalizeConfig(u.cfg())
+func (u *Updater) runUpdate(ctx context.Context, cfg Config, expectedVersion string) {
 	if u.hooks.CheckUpgrade != nil {
 		if err := u.hooks.CheckUpgrade(); err != nil {
-			u.setError(err.Error())
+			u.setError(ctx, err.Error())
 			return
 		}
 	}
 	release, err := u.checkForUpdate(ctx, cfg)
 	if err != nil {
-		u.setError("check failed: " + err.Error())
+		u.setError(ctx, "check failed: "+err.Error())
+		return
+	}
+	if ctx.Err() != nil || !sameFeed(cfg, normalizeConfig(u.cfg())) {
+		u.setError(ctx, "update canceled or policy changed, please check again")
 		return
 	}
 	if release == nil {
 		u.mu.Lock()
+		u.cancelRun = nil
 		u.status = Status{State: "idle", LastCheck: time.Now().UTC().Format(time.RFC3339)}
 		u.mu.Unlock()
 		return
 	}
 	if expectedVersion != "" && expectedVersion != release.TagName {
-		u.setError("release changed, please check again and confirm the new version")
+		u.setError(ctx, "release changed, please check again and confirm the new version")
 		return
 	}
 	u.mu.Lock()
@@ -373,20 +415,20 @@ func (u *Updater) runUpdate(ctx context.Context, expectedVersion string) {
 	u.mu.Unlock()
 
 	if err := preflightApply(); err != nil {
-		u.setError("preflight failed: " + err.Error())
+		u.setError(ctx, "preflight failed: "+err.Error())
 		return
 	}
 	path, err := u.download(ctx, release)
 	if err != nil {
-		u.setError("download failed: " + err.Error())
+		u.setError(ctx, "download failed: "+err.Error())
 		return
 	}
 
 	u.mu.Lock()
-	if !sameFeed(cfg, normalizeConfig(u.cfg())) {
+	if ctx.Err() != nil || !sameFeed(cfg, normalizeConfig(u.cfg())) {
 		u.mu.Unlock()
 		_ = os.Remove(path)
-		u.setError("update policy changed, please check again")
+		u.setError(ctx, "update policy changed, please check again")
 		return
 	}
 	u.status.DownloadProgress = 0
@@ -400,7 +442,7 @@ func (u *Updater) runUpdate(ctx context.Context, expectedVersion string) {
 	u.status.State = "ready"
 	u.status.Progress = updateProgressVerifyDone
 	u.pendingBinaryPath, u.pendingTag, u.pendingHash = path, release.TagName, release.ExpectedHash
-	u.pendingConfig = cfg
+	u.cancelRun = nil
 	u.mu.Unlock()
 	u.logger.Info("update ready, waiting for confirmation", "version", release.TagName)
 }
@@ -408,17 +450,17 @@ func (u *Updater) runUpdate(ctx context.Context, expectedVersion string) {
 func (u *Updater) finishUpdate(ctx context.Context, cfg Config, path, tag, expectedHash string) {
 	if err := u.waitForIdle(ctx); err != nil {
 		_ = os.Remove(path)
-		u.setError("apply deferred: " + err.Error())
+		u.setError(ctx, "apply deferred: "+err.Error())
 		return
 	}
-	if !sameFeed(cfg, normalizeConfig(u.cfg())) {
+	if ctx.Err() != nil || !sameFeed(cfg, normalizeConfig(u.cfg())) {
 		_ = os.Remove(path)
-		u.setError("update policy changed, please check again")
+		u.setError(ctx, "update policy changed, please check again")
 		return
 	}
 	if err := u.applyUpdate(path, tag, expectedHash); err != nil {
 		_ = os.Remove(path)
-		u.setError("apply failed: " + err.Error())
+		u.setError(ctx, "apply failed: "+err.Error())
 		u.notifyExecFailure(err)
 	}
 }
@@ -431,13 +473,21 @@ func isActiveState(state string) bool {
 	return state == "ready" || isInstalling(state)
 }
 
-func (u *Updater) setError(msg string) {
-	u.logger.Warn("update failed", "err", msg)
+func (u *Updater) setError(ctx context.Context, msg string) {
 	u.mu.Lock()
-	defer u.mu.Unlock()
+	// Keep the operation reserved until its worker has removed temporary
+	// files. A canceled feed must not leave its release visible to the UI.
+	if errors.Is(context.Cause(ctx), errPolicyChanged) {
+		u.clearPendingLocked()
+		u.mu.Unlock()
+		return
+	}
+	u.cancelRun = nil
 	u.status.State = "failed"
 	u.status.Error = msg
 	u.status.LastCheck = time.Now().UTC().Format(time.RFC3339)
+	u.mu.Unlock()
+	u.logger.Warn("update failed", "err", msg)
 }
 
 func (u *Updater) notifyExecFailure(err error) {
@@ -729,13 +779,16 @@ func validateManifestForChannel(manifest releaseManifest, channel string) error 
 	return nil
 }
 
-func (u *Updater) newHTTPClient() *http.Client {
+func newHTTPClient() *http.Client {
 	if testRoundTripper != nil {
 		return &http.Client{Transport: testRoundTripper}
 	}
 	return &http.Client{
 		Transport: &http.Transport{
-			Proxy: http.ProxyFromEnvironment,
+			Proxy:             http.ProxyFromEnvironment,
+			MaxIdleConns:      8,
+			IdleConnTimeout:   60 * time.Second,
+			ForceAttemptHTTP2: true,
 			DialContext: (&net.Dialer{
 				Timeout:   15 * time.Second,
 				KeepAlive: 30 * time.Second,
@@ -752,14 +805,15 @@ func (u *Updater) httpGet(ctx context.Context, rawURL string, limit int64) ([]by
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "warp-proxies-updater/1")
-	client := u.newHTTPClient()
-	defer client.CloseIdleConnections()
-	resp, err := client.Do(req)
+	resp, err := u.client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
+		// Optional signatures commonly return a short 404. Drain it so the
+		// connection can be reused for the next asset on the same host.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, errReleaseNotFound
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -952,7 +1006,9 @@ func (u *Updater) download(ctx context.Context, release *releaseInfo) (string, e
 	defer cancel()
 
 	target := targetName()
-	expectedHash, err := u.fetchVerifiedChecksum(downloadCtx, release, target)
+	checksumCtx, cancelChecksum := context.WithTimeout(downloadCtx, checkTimeout)
+	expectedHash, err := u.fetchVerifiedChecksum(checksumCtx, release, target)
+	cancelChecksum()
 	if err != nil {
 		return "", err
 	}
@@ -1072,9 +1128,7 @@ func (u *Updater) downloadFile(ctx context.Context, rawURL, destination string) 
 		return "", err
 	}
 	req.Header.Set("User-Agent", "warp-proxies-updater/1")
-	client := u.newHTTPClient()
-	defer client.CloseIdleConnections()
-	resp, err := client.Do(req)
+	resp, err := u.client.Do(req)
 	if err != nil {
 		return "", err
 	}

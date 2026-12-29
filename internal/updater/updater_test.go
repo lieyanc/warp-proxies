@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/lieyan/warp-proxies/internal/version"
@@ -340,8 +341,8 @@ func TestDownloadAndReadyDismissFlow(t *testing.T) {
 
 	dataDir := t.TempDir()
 
-	u := testUpdater(Config{Channel: "dev", Source: "github", Repo: "owner/repo"}, dataDir, RestartHooks{})
-	u.performUpdate(context.Background())
+	u := testUpdater(Config{Enabled: true, Channel: "dev", Source: "github", Repo: "owner/repo"}, dataDir, RestartHooks{})
+	u.checkAndUpdate(context.Background())
 
 	st := u.Status()
 	if st.State != "ready" || st.LatestVersion != "dev-0002-20261229-bbbbbbb" || !st.HasUpdate {
@@ -406,12 +407,12 @@ func TestDevToStableWaitsForConfirmation(t *testing.T) {
 			w.Write(data)
 		}
 	})
-	cfg := Config{Channel: "stable", Repo: "owner/repo"}
+	cfg := Config{Enabled: true, Channel: "stable", Repo: "owner/repo"}
 	dir := t.TempDir()
 	u := New(func() Config { return cfg }, func() string { return dir }, testLogger(), RestartHooks{
 		BeforeExec: func(string) error { return errors.New("unexpected restart") },
 	})
-	u.performUpdate(t.Context())
+	u.checkAndUpdate(t.Context())
 	if st := u.Status(); st.State != "ready" || st.LatestVersion != "v2.0.0" || st.IsPrerelease {
 		t.Fatalf("expected a staged stable release, got %+v", st)
 	}
@@ -482,5 +483,133 @@ func TestWindowsUpdateScriptContract(t *testing.T) {
 		if !strings.Contains(script, want) {
 			t.Errorf("Windows PS1 script missing %q", want)
 		}
+	}
+}
+
+func TestUpdateSchedulerRespondsToPolicy(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := normalizeConfig(Config{})
+		var checks atomic.Int32
+		u := New(func() Config { return cfg }, nil, testLogger(), RestartHooks{
+			CheckUpgrade: func() error {
+				checks.Add(1)
+				return errors.New("no network in scheduler test")
+			},
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		u.StartBackground(ctx)
+		u.StartBackground(ctx)
+		synctest.Wait()
+		check := func(after time.Duration, want int32) {
+			t.Helper()
+			time.Sleep(after)
+			synctest.Wait()
+			if got := checks.Load(); got != want {
+				t.Fatalf("checks = %d, want %d", got, want)
+			}
+		}
+		check(time.Hour, 0)
+		prev := cfg
+		cfg.Enabled = true
+		u.PolicyChanged(prev)
+		synctest.Wait()
+		check(31*time.Second, 1)
+		prev = cfg
+		cfg.CheckInterval = 60
+		u.PolicyChanged(prev)
+		synctest.Wait()
+		check(61*time.Second, 2)
+		prev = cfg
+		cfg.Enabled = false
+		u.PolicyChanged(prev)
+		synctest.Wait()
+		check(2*time.Hour, 2)
+	})
+}
+
+func TestPolicyChangeCancelsDownload(t *testing.T) {
+	setCurrentVersion(t, "dev-0001-20261228-aaaaaaa", fullCommitHex("aaaaaaa"))
+	cfg := normalizeConfig(Config{Channel: "dev", Repo: "owner/repo"})
+	started := make(chan struct{})
+	digest := strings.Repeat("b", 64)
+	setMockHTTP(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, ".sig"):
+			http.NotFound(w, r)
+		case strings.HasSuffix(r.URL.Path, "version.json"):
+			w.Write(manifestJSON("dev-0002-20261229-bbbbbbb", "bbbbbbb", "dev", digest, "new"))
+		case strings.HasSuffix(r.URL.Path, "SHA256SUMS"):
+			io.WriteString(w, digest+"  "+targetName()+"\n")
+		default:
+			close(started)
+			<-r.Context().Done()
+			http.Error(w, "canceled", http.StatusRequestTimeout)
+		}
+	})
+	dir := t.TempDir()
+	u := New(func() Config { return cfg }, func() string { return dir }, testLogger(), RestartHooks{})
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	run := u.reserveUpdate(ctx, "", false)
+	if run == nil {
+		t.Fatal("could not reserve update")
+	}
+	go func() {
+		run()
+		close(done)
+	}()
+	select {
+	case <-started:
+	case <-done:
+		t.Fatalf("download did not start: %+v", u.Status())
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if u.StartUpdate("") {
+		t.Fatal("overlapping update was accepted")
+	}
+	prev := cfg
+	cfg.Repo = "owner/other"
+	u.PolicyChanged(prev)
+	select {
+	case <-done:
+		if st := u.Status(); st.State != "idle" || st.HasUpdate || st.LatestVersion != "" || st.ReleaseNotes != "" || u.pendingBinaryPath != "" {
+			t.Fatalf("old feed data survived cancellation: %+v", st)
+		}
+		files, err := os.ReadDir(dir + "/updates")
+		if err != nil || len(files) != 0 {
+			t.Fatalf("canceled download left files: %v, %v", files, err)
+		}
+	case <-ctx.Done():
+		t.Fatal("old download was not canceled")
+	}
+}
+
+func TestUpdateHTTPConnectionReuse(t *testing.T) {
+	remotes := make(chan string, 3)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		remotes <- r.RemoteAddr
+		if r.URL.Path == "/missing" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = io.WriteString(w, "content")
+	}))
+	defer srv.Close()
+	u := testUpdater(Config{}, t.TempDir(), RestartHooks{})
+	defer u.client.CloseIdleConnections()
+	var remote string
+	for _, path := range []string{"/manifest", "/missing", "/checksums"} {
+		_, err := u.httpGet(t.Context(), srv.URL+path, 1024)
+		if (path == "/missing" && !errors.Is(err, errReleaseNotFound)) || (path != "/missing" && err != nil) {
+			t.Fatalf("%s: %v", path, err)
+		}
+		addr := <-remotes
+		if remote != "" && remote != addr {
+			t.Error("metadata and short 404 responses did not reuse the connection")
+		}
+		remote = addr
 	}
 }
