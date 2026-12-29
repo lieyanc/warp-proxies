@@ -1,0 +1,25 @@
+{
+  "proxy_host": "127.0.0.1",
+  "socks_port": 1080,
+  "http_port": 8080,
+  "proxy_user": "",
+  "proxy_pass": "",
+  "web_addr": ":9090",
+  "web_user": "admin",
+  "web_pass": "",
+  "log_level": "info",
+  "rotation_mode": "urltest",
+  "fixed_account_id": "",
+  "urltest_url": "https://www.gstatic.com/generate_204",
+  "urltest_interval": 300,
+  "urltest_tolerance": 50,
+  "random_interval": 30,
+  "update": {
+    "enabled": false,
+    "channel": "stable",
+    "check_interval": 3600,
+    "source": "github",
+    "proxy_url": "",
+    "repo": "lieyanc/warp-proxies"
+  }
+}

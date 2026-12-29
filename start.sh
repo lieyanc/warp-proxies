@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 REPO="lieyanc/warp-proxies"
 BINARY="warp-proxies"
@@ -18,7 +19,15 @@ info()  { echo -e "${GREEN}[INFO]${NC}  $*"; }
 warn()  { echo -e "${YELLOW}[WARN]${NC}  $*"; }
 error() { echo -e "${RED}[ERROR]${NC} $*"; exit 1; }
 
-# ── Detect architecture ────────────────────────────────
+# ── Detect OS & architecture ───────────────────────────
+detect_os() {
+    case "$(uname -s)" in
+        Linux)  echo "linux" ;;
+        Darwin) echo "darwin" ;;
+        *) error "Unsupported OS: $(uname -s)" ;;
+    esac
+}
+
 detect_arch() {
     local arch
     arch=$(uname -m)
@@ -33,9 +42,10 @@ detect_arch() {
 json_field() {
     local file="$1" key="$2"
     if command -v jq &>/dev/null; then
-        jq -r ".$key // empty" "$file" 2>/dev/null
+        jq -r "$key // empty" "$file" 2>/dev/null
     else
-        grep -o "\"$key\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" "$file" 2>/dev/null \
+        local bare="${key##*.}"
+        grep -o "\"${bare}\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" "$file" 2>/dev/null \
             | head -1 | sed 's/.*:.*"\(.*\)"/\1/'
     fi
 }
@@ -50,85 +60,96 @@ parse_port() {
 get_channel() {
     if [[ -f "$SETTINGS_FILE" ]]; then
         local ch
-        ch=$(json_field "$SETTINGS_FILE" "update_channel")
-        if [[ -n "$ch" ]]; then
+        ch=$(json_field "$SETTINGS_FILE" ".update.channel" || true)
+        if [[ -z "$ch" ]]; then
+            ch=$(json_field "$SETTINGS_FILE" ".update_channel" || true)
+        fi
+        if [[ "$ch" == "stable" || "$ch" == "dev" ]]; then
             info "Update channel: ${ch} (from settings.json)" >&2
             echo "$ch"
             return
         fi
     fi
 
-    # First run — interactive prompt
     echo "" >&2
-    echo -e "${CYAN}First run detected. No configuration found.${NC}" >&2
-    echo -e "Default update channel: ${YELLOW}dev${NC} (pre-release builds from master)" >&2
-    echo -e "Alternative: ${GREEN}stable${NC} (tagged releases only)" >&2
+    echo -e "${CYAN}No update channel configured.${NC}" >&2
+    echo -e "Default update channel: ${GREEN}stable${NC} (tagged SemVer releases)" >&2
+    echo -e "Alternative: ${YELLOW}dev${NC} (rolling pre-release builds from master)" >&2
     echo "" >&2
-    read -rp "Use dev channel? [Y/n] " answer
-    case "$answer" in
-        [nN]|[nN][oO])
-            info "Using stable channel" >&2
-            echo "stable"
-            ;;
-        *)
-            info "Using dev channel" >&2
-            echo "dev"
-            ;;
-    esac
+    if [[ -t 0 ]]; then
+        read -rp "Use stable channel? [Y/n] " answer
+        case "$answer" in
+            [nN]|[nN][oO])
+                info "Using dev channel" >&2
+                echo "dev"
+                ;;
+            *)
+                info "Using stable channel" >&2
+                echo "stable"
+                ;;
+        esac
+    else
+        info "Non-interactive shell detected; defaulting to stable channel" >&2
+        echo "stable"
+    fi
 }
 
-# ── Build download URL ────────────────────────────────
-get_download_url() {
-    local channel="$1" arch="$2"
-    local tag asset_name
-
-    asset_name="${BINARY}-linux-${arch}"
-
+# ── Build direct CDN base URL (no GitHub REST API) ────
+get_release_base_url() {
+    local channel="$1"
     if [[ "$channel" == "stable" ]]; then
-        # Stable: need API to resolve latest tag
-        info "Fetching latest stable release tag..."
-        local api_url="https://api.github.com/repos/${REPO}/releases/latest"
-        local response
-        response=$(curl -fsSL "$api_url") || error "Failed to fetch release info from GitHub"
-        if command -v jq &>/dev/null; then
-            tag=$(echo "$response" | jq -r ".tag_name")
-        else
-            tag=$(echo "$response" | grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' \
-                | head -1 | sed 's/.*"\(v[^"]*\)".*/\1/')
-        fi
-        [[ -z "$tag" || "$tag" == "null" ]] && error "Failed to determine latest stable tag"
+        echo "https://github.com/${REPO}/releases/latest/download"
     else
-        tag="dev"
+        echo "https://github.com/${REPO}/releases/download/dev"
+    fi
+}
+
+# ── Verify downloaded binary against SHA256SUMS ───────
+verify_checksum() {
+    local sums_file="$1" asset_name="$2" target_file="$3"
+    local expected actual
+    expected=$(awk -v target="$asset_name" '$2 == target { print tolower($1); exit }' "$sums_file")
+    [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || error "Asset ${asset_name} not found in SHA256SUMS"
+
+    if command -v sha256sum &>/dev/null; then
+        actual=$(sha256sum "$target_file" | awk '{print tolower($1)}')
+    elif command -v shasum &>/dev/null; then
+        actual=$(shasum -a 256 "$target_file" | awk '{print tolower($1)}')
+    else
+        error "Neither sha256sum nor shasum is installed"
     fi
 
-    echo "https://github.com/${REPO}/releases/download/${tag}/${asset_name}"
+    [[ "$actual" == "$expected" ]] || error "SHA256 mismatch for ${asset_name}: expected ${expected}, got ${actual}"
+    info "SHA256 verified: ${actual}"
 }
 
-# ── Kill existing process on port ─────────────────────
-kill_existing() {
-    local port="$1"
-    local pids
-
+# Stop only this installation. Other applications can share the port number.
+stop_existing() {
+    local port="$1" pid pids
     if command -v lsof &>/dev/null; then
-        pids=$(lsof -ti :"$port" 2>/dev/null || true)
+        pids=$(lsof -nP -tiTCP:"$port" -sTCP:LISTEN 2>/dev/null || true)
+    elif command -v ss &>/dev/null; then
+        pids=$(ss -tlnp "sport = :$port" | grep -oP 'pid=\K[0-9]+' || true)
     elif command -v fuser &>/dev/null; then
         pids=$(fuser "$port/tcp" 2>/dev/null || true)
-    elif command -v ss &>/dev/null; then
-        pids=$(ss -tlnp "sport = :$port" 2>/dev/null | grep -oP 'pid=\K[0-9]+' || true)
+    else
+        return
     fi
-
-    if [[ -n "$pids" ]]; then
-        info "Stopping existing process on port ${port} (PID: ${pids})..."
-        echo "$pids" | xargs kill 2>/dev/null || true
-        sleep 1
-        # Force kill if still alive
-        echo "$pids" | while read -r pid; do
-            if kill -0 "$pid" 2>/dev/null; then
-                warn "Force killing PID ${pid}..."
-                kill -9 "$pid" 2>/dev/null || true
-            fi
+    for pid in $pids; do
+        if [[ ! "./$BINARY" -ef "/proc/$pid/exe" ]] &&
+           ! lsof -a -p "$pid" -d txt -Fn 2>/dev/null | grep -Fx "n$(pwd -P)/$BINARY" >/dev/null; then
+            error "Port $port is used by another program (PID $pid). No process stopped."
+        fi
+        info "Stopping warp-proxies (PID $pid)..."
+        kill "$pid"
+        for _ in {1..50}; do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 0.2
         done
-    fi
+        if kill -0 "$pid" 2>/dev/null; then
+            error "Existing service is still stopping. Retry when shutdown completes."
+        fi
+    done
 }
 
 # ── Main ──────────────────────────────────────────────
@@ -138,18 +159,19 @@ main() {
     echo -e "${CYAN}╚══════════════════════════════════════╝${NC}"
     echo ""
 
-    local arch channel web_addr web_port download_url
-
-    # Detect architecture
+    local os_name arch channel web_addr web_port base_url asset_name
+    os_name=$(detect_os)
     arch=$(detect_arch)
-    info "Architecture: linux/${arch}"
+    info "Platform: ${os_name}/${arch}"
 
-    # Determine channel
-    channel=$(get_channel)
+    case "${1:-}" in
+        "") channel=$(get_channel) ;;
+        stable|dev) channel="$1" ;;
+        *) error "Usage: ./start.sh [stable|dev]" ;;
+    esac
 
-    # Read web port from config (default 9090)
     if [[ -f "$SETTINGS_FILE" ]]; then
-        web_addr=$(json_field "$SETTINGS_FILE" "web_addr")
+        web_addr=$(json_field "$SETTINGS_FILE" ".web_addr" || true)
     fi
     if [[ -n "${web_addr:-}" ]]; then
         info "Web address: ${web_addr} (from settings.json)"
@@ -158,42 +180,41 @@ main() {
     web_port=$(parse_port "$web_addr")
     web_port="${web_port:-9090}"
 
-    # Get download URL
-    download_url=$(get_download_url "$channel" "$arch")
-    info "Downloading: ${download_url}"
+    asset_name="${BINARY}-${os_name}-${arch}"
+    base_url=$(get_release_base_url "$channel")
 
-    # Download binary
-    curl -fSL -o "${BINARY}.tmp" "$download_url" || error "Download failed"
-    chmod +x "${BINARY}.tmp"
+    sums_tmp=$(mktemp)
+    trap 'rm -f "$sums_tmp" "${BINARY}.tmp"' EXIT
 
-    # Check version of new binary
-    local new_version
-    new_version=$("./${BINARY}.tmp" -version 2>/dev/null | awk '{print $2}') || true
-    if [[ -n "$new_version" ]]; then
-        info "New version: ${new_version}"
-    fi
+    info "Fetching SHA256SUMS from ${base_url}/SHA256SUMS"
+    curl -fsSL -o "$sums_tmp" "${base_url}/SHA256SUMS" || \
+        error "Cannot fetch SHA256SUMS for ${channel}. Use a release with checksums or build from source with make build. Existing service unchanged."
 
-    # Kill existing process
-    kill_existing "$web_port"
+    info "Downloading ${base_url}/${asset_name}"
+    curl -fSL -o "${BINARY}.tmp" "${base_url}/${asset_name}" || error "Download failed"
+    verify_checksum "$sums_tmp" "$asset_name" "${BINARY}.tmp"
+    chmod 0755 "${BINARY}.tmp"
 
-    # Replace binary
+    "./${BINARY}.tmp" -data "$DATA_DIR" -check-upgrade || \
+        error "Preflight failed. Migrate accounts or settings in the current WebUI before retrying. Existing service unchanged."
+    info "New version: $("./${BINARY}.tmp" -version)"
+
+    stop_existing "$web_port"
     mv -f "${BINARY}.tmp" "$BINARY"
-
-    # Ensure data directory exists
     mkdir -p "$DATA_DIR"
 
-    # Start
     info "Starting warp-proxies..."
-    nohup "./$BINARY" -data "$DATA_DIR" >> "$LOG_FILE" 2>&1 &
+    nohup "./$BINARY" -data "$DATA_DIR" -init-channel "$channel" >> "$LOG_FILE" 2>&1 &
     local pid=$!
 
-    # Verify
     sleep 2
     if kill -0 "$pid" 2>/dev/null; then
         echo ""
         info "warp-proxies is running (PID: ${pid})"
         info "WebUI: http://$(hostname -I 2>/dev/null | awk '{print $1}' || echo 'localhost'):${web_port}"
         info "Log:   ${LOG_FILE}"
+        info "WebUI credentials: ${SETTINGS_FILE}"
+        info "Tip:   Future updates can be performed directly inside the WebUI (in-app OTA)."
     else
         error "Process exited unexpectedly. Check ${LOG_FILE} for details."
     fi

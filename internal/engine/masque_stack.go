@@ -20,9 +20,6 @@ import (
 	"github.com/sagernet/gvisor/pkg/tcpip/transport/tcp"
 	"github.com/sagernet/gvisor/pkg/tcpip/transport/udp"
 	"github.com/sagernet/gvisor/pkg/waiter"
-	E "github.com/sagernet/sing/common/exceptions"
-	M "github.com/sagernet/sing/common/metadata"
-	N "github.com/sagernet/sing/common/network"
 )
 
 const (
@@ -36,9 +33,9 @@ const (
 	masqueTCPTXMax = 4 << 20
 )
 
-// masqueStack is a lightweight userspace TCP/IP stack backed by sing-box's gVisor
-// implementation. Outbound IP packets are emitted on the outbound channel for the
-// MASQUE Connect-IP tunnel, and inbound IP packets are injected via DeliverPacket.
+// masqueStack is a standalone userspace TCP/IP stack backed by gVisor.
+// Outbound IP packets are emitted on the outbound channel for the MASQUE
+// CONNECT-IP tunnel, and inbound IP packets are injected via DeliverPacket.
 type masqueStack struct {
 	ipStack      *stack.Stack
 	mtu          uint32
@@ -122,14 +119,17 @@ func newMASQUEStack(addresses []netip.Prefix, mtu uint32) (*masqueStack, error) 
 	return ms, nil
 }
 
-func (s *masqueStack) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	if !destination.Addr.IsValid() {
-		return nil, E.Cause(os.ErrInvalid, "invalid non-IP destination")
+func (s *masqueStack) HasIPv4() bool { return s.inet4Address.IsValid() }
+func (s *masqueStack) HasIPv6() bool { return s.inet6Address.IsValid() }
+
+func (s *masqueStack) DialContext(ctx context.Context, network string, destination netip.AddrPort) (net.Conn, error) {
+	if !destination.IsValid() {
+		return nil, fmt.Errorf("%w: invalid destination %v", os.ErrInvalid, destination)
 	}
-	destAddr := destination.Addr.Unmap()
+	destAddr := destination.Addr().Unmap()
 	remote := tcpip.FullAddress{
 		NIC:  masqueNICID,
-		Port: destination.Port,
+		Port: destination.Port(),
 		Addr: tcpip.AddrFromSlice(destAddr.AsSlice()),
 	}
 	bind, networkProto, err := s.localBindFor(destAddr.Is4())
@@ -137,21 +137,19 @@ func (s *masqueStack) DialContext(ctx context.Context, network string, destinati
 		return nil, err
 	}
 
-	switch N.NetworkName(network) {
-	case N.NetworkTCP:
+	switch network {
+	case "tcp", "tcp4", "tcp6":
 		return dialMASQUETCP(ctx, s.ipStack, bind, remote, networkProto)
-	case N.NetworkUDP:
+	case "udp", "udp4", "udp6":
 		return gonet.DialUDP(s.ipStack, &bind, &remote, networkProto)
 	default:
-		return nil, E.Extend(N.ErrUnknownNetwork, network)
+		return nil, fmt.Errorf("unsupported network %q", network)
 	}
 }
 
-func (s *masqueStack) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	isV4 := true
-	if destination.Addr.IsValid() {
-		isV4 = destination.Addr.Unmap().Is4()
-	} else if !s.inet4Address.IsValid() && s.inet6Address.IsValid() {
+func (s *masqueStack) ListenPacket(isV6 bool) (net.PacketConn, error) {
+	isV4 := !isV6
+	if isV4 && !s.inet4Address.IsValid() && s.inet6Address.IsValid() {
 		isV4 = false
 	}
 	bind, networkProto, err := s.localBindFor(isV4)
@@ -164,7 +162,7 @@ func (s *masqueStack) ListenPacket(ctx context.Context, destination M.Socksaddr)
 func (s *masqueStack) localBindFor(isV4 bool) (tcpip.FullAddress, tcpip.NetworkProtocolNumber, error) {
 	if isV4 {
 		if !s.inet4Address.IsValid() {
-			return tcpip.FullAddress{}, 0, E.New("missing IPv4 local address")
+			return tcpip.FullAddress{}, 0, errors.New("missing IPv4 local address")
 		}
 		return tcpip.FullAddress{
 			NIC:  masqueNICID,
@@ -172,7 +170,7 @@ func (s *masqueStack) localBindFor(isV4 bool) (tcpip.FullAddress, tcpip.NetworkP
 		}, header.IPv4ProtocolNumber, nil
 	}
 	if !s.inet6Address.IsValid() {
-		return tcpip.FullAddress{}, 0, E.New("missing IPv6 local address")
+		return tcpip.FullAddress{}, 0, errors.New("missing IPv6 local address")
 	}
 	return tcpip.FullAddress{
 		NIC:  masqueNICID,
@@ -289,7 +287,7 @@ func dialMASQUETCP(ctx context.Context, s *stack.Stack, localAddr, remoteAddr tc
 		return nil, &net.OpError{
 			Op:   "connect",
 			Net:  "tcp",
-			Addr: M.SocksaddrFromNetIP(netip.AddrPortFrom(remoteIP, remoteAddr.Port)).TCPAddr(),
+			Addr: net.TCPAddrFromAddrPort(netip.AddrPortFrom(remoteIP, remoteAddr.Port)),
 			Err:  errors.New(connErr.String()),
 		}
 	}

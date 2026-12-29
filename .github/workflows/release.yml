@@ -6,137 +6,490 @@ on:
       - master
     tags:
       - 'v*'
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/master' }}
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build:
-    strategy:
-      matrix:
-        include:
-          - goos: linux
-            goarch: amd64
-          - goos: linux
-            goarch: arm64
-          - goos: darwin
-            goarch: amd64
-          - goos: darwin
-            goarch: arm64
+  meta:
+    name: Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      commit: ${{ steps.meta.outputs.commit }}
+      build_time: ${{ steps.meta.outputs.build_time }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+    steps:
+      - id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${GITHUB_SHA::7}"
+          BUILD_TIME="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/}"
+            [[ "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || {
+              echo "release tag must be canonical vMAJOR.MINOR.PATCH" >&2
+              exit 1
+            }
+            RELEASE_TAG="$VERSION"
+          elif [[ "${GITHUB_REF}" == refs/heads/master ]]; then
+            DATE="$(date -u +'%Y%m%d')"
+            RUN_NUM="$(printf '%04d' "${GITHUB_RUN_NUMBER}")"
+            VERSION="dev-${RUN_NUM}-${DATE}-${SHORT_SHA}"
+            RELEASE_TAG="dev"
+          else
+            VERSION="dev"
+            RELEASE_TAG=""
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "commit=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          echo "build_time=${BUILD_TIME}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+
+  web:
+    name: Build Web UI
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
+      - uses: pnpm/action-setup@v4
         with:
-          go-version: '1.26'
-
-      - name: Determine version
-        id: version
-        run: |
-          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            echo "version=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
-          else
-            BUILD=$(printf '%04d' "${{ github.run_number }}")
-            DATE=$(date -u +%Y%m%d)
-            SHA=${GITHUB_SHA::7}
-            echo "version=dev-${BUILD}-${DATE}-${SHA}" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Build
-        env:
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
-          CGO_ENABLED: 0
-        run: |
-          BINARY=warp-proxies-${{ matrix.goos }}-${{ matrix.goarch }}
-          go build -tags "with_wireguard,with_gvisor,with_clash_api" \
-            -trimpath \
-            -ldflags "-s -w -X main.version=${{ steps.version.outputs.version }}" \
-            -o ${BINARY} .
-
+          package_json_file: web/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Install dependencies
+        working-directory: web
+        run: pnpm install --frozen-lockfile
+      - name: Typecheck & build bundle into internal/web/dist
+        working-directory: web
+        run: pnpm build
       - uses: actions/upload-artifact@v4
         with:
-          name: warp-proxies-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: warp-proxies-${{ matrix.goos }}-${{ matrix.goarch }}
+          name: web-assets
+          path: internal/web/dist
+          if-no-files-found: error
           retention-days: 3
 
-  release:
-    needs: build
+  test:
+    name: Test
     runs-on: ubuntu-latest
+    needs: [web]
     steps:
-      - name: Determine dev version
-        if: "!startsWith(github.ref, 'refs/tags/')"
-        id: dev
-        run: |
-          BUILD=$(printf '%04d' "${{ github.run_number }}")
-          DATE=$(date -u +%Y%m%d)
-          SHA=${GITHUB_SHA::7}
-          echo "version=dev-${BUILD}-${DATE}-${SHA}" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Fetch web bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: web-assets
+          path: internal/web/dist
+      - run: go vet ./...
+      - run: go test ./...
+      - name: Compile Windows updater tests
+        run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/updater.test.exe" ./internal/updater
 
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    needs: [meta, web, test]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-amd64
+            goos: linux
+            goarch: amd64
+            ext: ""
+          - target: linux-arm64
+            goos: linux
+            goarch: arm64
+            ext: ""
+          - target: darwin-amd64
+            goos: darwin
+            goarch: amd64
+            ext: ""
+          - target: darwin-arm64
+            goos: darwin
+            goarch: arm64
+            ext: ""
+          - target: windows-amd64
+            goos: windows
+            goarch: amd64
+            ext: ".exe"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Fetch web bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: web-assets
+          path: internal/web/dist
+      - name: Build binary
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          COMMIT: ${{ needs.meta.outputs.commit }}
+          BUILD_TIME: ${{ needs.meta.outputs.build_time }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          PKG="github.com/lieyan/warp-proxies/internal/version"
+          BIN="warp-proxies-${{ matrix.target }}${{ matrix.ext }}"
+          go build -trimpath \
+            -ldflags="-s -w -X ${PKG}.Version=${VERSION} -X ${PKG}.Commit=${COMMIT} -X ${PKG}.BuildTime=${BUILD_TIME}" \
+            -o "dist/${BIN}" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: warp-proxies-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 3
+
+  release-dev:
+    name: Publish Dev Release
+    runs-on: ubuntu-latest
+    needs: [meta, build]
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/master'
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
       - uses: actions/download-artifact@v4
         with:
-          path: artifacts
+          pattern: warp-proxies-*
+          path: release
           merge-multiple: true
-
-      - name: Create Release (tag)
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: artifacts/*
-          generate_release_notes: true
-
-      - name: Move dev tag to latest commit
-        if: "!startsWith(github.ref, 'refs/tags/')"
-        run: |
-          gh api repos/${{ github.repository }}/git/refs/tags/dev \
-            -X PATCH -f sha=${{ github.sha }} -F force=true \
-            || gh api repos/${{ github.repository }}/git/refs \
-            -X POST -f ref=refs/tags/dev -f sha=${{ github.sha }}
+      - name: Generate dev changelog before moving rolling tag
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          COMMIT: ${{ needs.meta.outputs.commit }}
+          BUILD_TIME: ${{ needs.meta.outputs.build_time }}
+        run: |
+          go run ./scripts/release-notes \
+            -channel dev \
+            -repo "$GITHUB_REPOSITORY" \
+            -version "$VERSION" \
+            -commit "$COMMIT" \
+            -build-time "$BUILD_TIME" \
+            > release-notes.md
+      - name: Create release metadata and optional signatures
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          COMMIT: ${{ needs.meta.outputs.commit }}
+          BUILD_TIME: ${{ needs.meta.outputs.build_time }}
+        run: |
+          set -euo pipefail
+          EMBEDDED_PUBLIC_KEY="$(awk -F '"' '/signingPublicKeyHex =/{print $2; exit}' internal/updater/updater.go)"
+          VERIFY_ARGS=(-allow-unsigned)
+          if [[ -n "${UPDATE_SIGNING_KEY}" ]]; then
+            DERIVED_PUBLIC_KEY="$(go run ./scripts/sign -pubkey)"
+            [[ -n "$EMBEDDED_PUBLIC_KEY" && "$DERIVED_PUBLIC_KEY" == "$EMBEDDED_PUBLIC_KEY" ]] || {
+              echo "UPDATE_SIGNING_KEY does not match updater signingPublicKeyHex" >&2
+              exit 1
+            }
+            VERIFY_ARGS=(-verify-public-key "$EMBEDDED_PUBLIC_KEY")
+          elif [[ -n "$EMBEDDED_PUBLIC_KEY" ]]; then
+            VERIFY_ARGS=(-allow-unsigned -verify-public-key "$EMBEDDED_PUBLIC_KEY")
+          fi
 
-      - name: Update dev pre-release
-        if: "!startsWith(github.ref, 'refs/tags/')"
-        uses: softprops/action-gh-release@v2
+          ASSETS='{}'
+          shopt -s nullglob
+          EXPECTED_ASSETS=(
+            warp-proxies-darwin-amd64
+            warp-proxies-darwin-arm64
+            warp-proxies-linux-amd64
+            warp-proxies-linux-arm64
+            warp-proxies-windows-amd64.exe
+          )
+          for NAME in "${EXPECTED_ASSETS[@]}"; do
+            [[ -f "release/$NAME" ]] || {
+              echo "missing release asset: $NAME" >&2
+              exit 1
+            }
+          done
+          BINARY_FILES=(release/warp-proxies-*)
+          [[ ${#BINARY_FILES[@]} -eq ${#EXPECTED_ASSETS[@]} ]] || {
+            echo "unexpected extra release binaries" >&2
+            exit 1
+          }
+
+          : > release/SHA256SUMS
+          for NAME in "${EXPECTED_ASSETS[@]}"; do
+            DIGEST="$(sha256sum "release/$NAME" | awk '{print tolower($1)}')"
+            [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]] || {
+              echo "invalid sha256 digest for $NAME" >&2
+              exit 1
+            }
+            printf '%s  %s\n' "$DIGEST" "$NAME" >> release/SHA256SUMS
+            ASSETS="$(jq -cn --argjson assets "$ASSETS" --arg name "$NAME" --arg digest "$DIGEST" '$assets + {($name):$digest}')"
+          done
+          (cd release && sha256sum --check --status SHA256SUMS)
+
+          jq -n \
+            --arg version "$VERSION" \
+            --arg commit "$COMMIT" \
+            --arg build_time "$BUILD_TIME" \
+            --arg tag "dev" \
+            --argjson assets "$ASSETS" \
+            --rawfile release_notes release-notes.md \
+            '{version:$version,commit:$commit,build_time:$build_time,tag:$tag,assets:$assets,release_notes:$release_notes}' \
+            > release/version.json
+
+          if [[ -n "${UPDATE_SIGNING_KEY}" ]]; then
+            go run ./scripts/sign release/SHA256SUMS release/version.json
+          else
+            echo "Publishing without signatures; clients will verify SHA-256 checksums."
+          fi
+
+          for NAME in "${EXPECTED_ASSETS[@]}"; do
+            go run ./scripts/sign \
+              "${VERIFY_ARGS[@]}" \
+              -verify-asset "$NAME" \
+              -expected-tag dev \
+              -expected-commit "$COMMIT" \
+              release/version.json release/SHA256SUMS
+          done
+      - name: Refresh rolling dev release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          COMMIT: ${{ needs.meta.outputs.commit }}
+        run: |
+          set -euo pipefail
+          git tag -f dev "${GITHUB_SHA}"
+          git push --force origin refs/tags/dev
+          # TODO(ota-compat): Keep parenthesized "Dev Build (${VERSION})" title format while legacy
+          # warp-proxies instances (which parse version from parentheses) upgrade to unified OTA.
+          RELEASE_TITLE="Dev Build (${VERSION})"
+          if gh release view dev --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            PREVIOUS_ASSETS="$(gh release view dev --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name | select(startswith("warp-proxies-") or endswith(".sha256") or endswith(".sig") or . == "SHA256SUMS")')"
+            while IFS= read -r NAME; do
+              if [[ -n "$NAME" && ! -f "release/$NAME" ]]; then
+                gh release delete-asset dev "$NAME" --yes --repo "${GITHUB_REPOSITORY}"
+              fi
+            done <<< "$PREVIOUS_ASSETS"
+            gh release upload dev release/warp-proxies-* release/SHA256SUMS --clobber --repo "${GITHUB_REPOSITORY}"
+            if [[ -f release/SHA256SUMS.sig ]]; then
+              gh release upload dev release/SHA256SUMS.sig --clobber --repo "${GITHUB_REPOSITORY}"
+            fi
+            if [[ -f release/version.json.sig ]]; then
+              gh release upload dev release/version.json.sig --clobber --repo "${GITHUB_REPOSITORY}"
+            fi
+            gh release upload dev release/version.json --clobber --repo "${GITHUB_REPOSITORY}"
+            gh release edit dev \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "${RELEASE_TITLE}" \
+              --notes-file release-notes.md \
+              --prerelease \
+              --target "${GITHUB_SHA}" \
+              --latest=false
+          else
+            gh release create dev release/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "${RELEASE_TITLE}" \
+              --notes-file release-notes.md \
+              --prerelease \
+              --target "${GITHUB_SHA}" \
+              --latest=false
+          fi
+
+  release-prod:
+    name: Publish Stable Release
+    runs-on: ubuntu-latest
+    needs: [meta, build]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
         with:
-          tag_name: dev
-          name: "Dev Build (${{ steps.dev.outputs.version }})"
-          body: |
-            Automated pre-release from `master` branch.
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: warp-proxies-*
+          path: release
+          merge-multiple: true
+      - name: Generate stable changelog
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          COMMIT: ${{ needs.meta.outputs.commit }}
+          BUILD_TIME: ${{ needs.meta.outputs.build_time }}
+        run: |
+          go run ./scripts/release-notes \
+            -channel stable \
+            -repo "$GITHUB_REPOSITORY" \
+            -version "$VERSION" \
+            -commit "$COMMIT" \
+            -build-time "$BUILD_TIME" \
+            > release-notes.md
+      - name: Create release metadata and optional signatures
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          COMMIT: ${{ needs.meta.outputs.commit }}
+          BUILD_TIME: ${{ needs.meta.outputs.build_time }}
+          RELEASE_TAG: ${{ needs.meta.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          EMBEDDED_PUBLIC_KEY="$(awk -F '"' '/signingPublicKeyHex =/{print $2; exit}' internal/updater/updater.go)"
+          VERIFY_ARGS=(-allow-unsigned)
+          if [[ -n "${UPDATE_SIGNING_KEY}" ]]; then
+            DERIVED_PUBLIC_KEY="$(go run ./scripts/sign -pubkey)"
+            [[ -n "$EMBEDDED_PUBLIC_KEY" && "$DERIVED_PUBLIC_KEY" == "$EMBEDDED_PUBLIC_KEY" ]] || {
+              echo "UPDATE_SIGNING_KEY does not match updater signingPublicKeyHex" >&2
+              exit 1
+            }
+            VERIFY_ARGS=(-verify-public-key "$EMBEDDED_PUBLIC_KEY")
+          elif [[ -n "$EMBEDDED_PUBLIC_KEY" ]]; then
+            VERIFY_ARGS=(-allow-unsigned -verify-public-key "$EMBEDDED_PUBLIC_KEY")
+          fi
 
-            Version: `${{ steps.dev.outputs.version }}`
-            Commit: ${{ github.sha }}
-          files: artifacts/*
-          prerelease: true
-          make_latest: false
+          ASSETS='{}'
+          shopt -s nullglob
+          EXPECTED_ASSETS=(
+            warp-proxies-darwin-amd64
+            warp-proxies-darwin-arm64
+            warp-proxies-linux-amd64
+            warp-proxies-linux-arm64
+            warp-proxies-windows-amd64.exe
+          )
+          for NAME in "${EXPECTED_ASSETS[@]}"; do
+            [[ -f "release/$NAME" ]] || {
+              echo "missing release asset: $NAME" >&2
+              exit 1
+            }
+          done
+          BINARY_FILES=(release/warp-proxies-*)
+          [[ ${#BINARY_FILES[@]} -eq ${#EXPECTED_ASSETS[@]} ]] || {
+            echo "unexpected extra release binaries" >&2
+            exit 1
+          }
+
+          : > release/SHA256SUMS
+          for NAME in "${EXPECTED_ASSETS[@]}"; do
+            DIGEST="$(sha256sum "release/$NAME" | awk '{print tolower($1)}')"
+            [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]] || {
+              echo "invalid sha256 digest for $NAME" >&2
+              exit 1
+            }
+            printf '%s  %s\n' "$DIGEST" "$NAME" >> release/SHA256SUMS
+            ASSETS="$(jq -cn --argjson assets "$ASSETS" --arg name "$NAME" --arg digest "$DIGEST" '$assets + {($name):$digest}')"
+          done
+          (cd release && sha256sum --check --status SHA256SUMS)
+
+          jq -n \
+            --arg version "$VERSION" \
+            --arg commit "$COMMIT" \
+            --arg build_time "$BUILD_TIME" \
+            --arg tag "$RELEASE_TAG" \
+            --argjson assets "$ASSETS" \
+            --rawfile release_notes release-notes.md \
+            '{version:$version,commit:$commit,build_time:$build_time,tag:$tag,assets:$assets,release_notes:$release_notes}' \
+            > release/version.json
+
+          if [[ -n "${UPDATE_SIGNING_KEY}" ]]; then
+            go run ./scripts/sign release/SHA256SUMS release/version.json
+          else
+            echo "Publishing without signatures; clients will verify SHA-256 checksums."
+          fi
+
+          for NAME in "${EXPECTED_ASSETS[@]}"; do
+            go run ./scripts/sign \
+              "${VERIFY_ARGS[@]}" \
+              -verify-asset "$NAME" \
+              -expected-tag "$RELEASE_TAG" \
+              -expected-commit "$COMMIT" \
+              release/version.json release/SHA256SUMS
+          done
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.meta.outputs.release_tag }}
+          name: Release ${{ needs.meta.outputs.version }}
+          prerelease: false
+          body_path: release-notes.md
+          make_latest: true
+          fail_on_unmatched_files: true
+          files: release/*
 
   cleanup-artifacts:
-    name: Clean Up Old Artifacts
-    needs:
-      - build
-      - release
-    if: ${{ always() && !cancelled() && needs.build.result == 'success' }}
+    name: Keep Artifacts From Latest 3 Runs
     runs-on: ubuntu-latest
+    needs: [build, release-dev, release-prod]
+    if: ${{ always() && !cancelled() && github.event_name != 'pull_request' }}
     permissions:
       actions: write
       contents: read
+    concurrency:
+      group: release-artifact-cleanup
+      cancel-in-progress: false
     steps:
-      - name: Delete artifacts from previous runs
-        uses: actions/github-script@v7
+      - uses: actions/github-script@v7
         with:
           script: |
-            const { owner, repo } = context.repo;
-            const artifacts = await github.paginate(
-              github.rest.actions.listArtifactsForRepo,
-              { owner, repo, per_page: 100 },
-            );
-
+            const repo = context.repo;
+            const { data: current } = await github.rest.actions.getWorkflowRun({
+              ...repo, run_id: context.runId,
+            });
+            const artifacts = await github.paginate(github.rest.actions.listArtifactsForRepo, {
+              ...repo, per_page: 100,
+            });
+            const byRun = new Map();
             for (const artifact of artifacts) {
-              if (artifact.workflow_run?.id === context.runId) continue;
-              await github.rest.actions.deleteArtifact({
-                owner,
-                repo,
-                artifact_id: artifact.id,
+              const runId = artifact.workflow_run?.id;
+              if (!runId || artifact.expired) continue;
+              if (!byRun.has(runId)) byRun.set(runId, []);
+              byRun.get(runId).push(artifact);
+            }
+            const candidates = [];
+            for (const runId of byRun.keys()) {
+              const run = runId === current.id ? current : (
+                await github.rest.actions.getWorkflowRun({ ...repo, run_id: runId })
+              ).data;
+              if (run.workflow_id !== current.workflow_id) continue;
+              if (run.id !== current.id && run.status !== 'completed') continue;
+              candidates.push(run);
+            }
+            candidates.sort((a, b) => b.run_number - a.run_number);
+            core.info(`Keeping artifact runs: ${candidates.slice(0, 3).map(run => run.id).join(', ')}`);
+            for (const run of candidates.slice(3)) {
+              const { data: latest } = await github.rest.actions.getWorkflowRun({
+                ...repo, run_id: run.id,
               });
+              if (latest.id !== current.id && latest.status !== 'completed') continue;
+              if (latest.run_attempt !== run.run_attempt) continue;
+              for (const artifact of byRun.get(run.id)) {
+                core.info(`Deleting ${artifact.name} from run ${run.id}`);
+                try {
+                  await github.rest.actions.deleteArtifact({ ...repo, artifact_id: artifact.id });
+                } catch (error) {
+                  if (error.status !== 404) throw error;
+                }
+              }
             }

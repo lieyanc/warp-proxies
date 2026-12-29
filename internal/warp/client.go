@@ -3,7 +3,6 @@ package warp
 import (
 	"bytes"
 	"crypto/tls"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -22,9 +21,6 @@ const (
 	DefaultMASQUEPort       = 443
 	DefaultMASQUESNI        = "consumer-masque.cloudflareclient.com"
 	DefaultMASQUEConnectURI = "https://cloudflareaccess.com"
-
-	DefaultWGEndpoint = "engage.cloudflareclient.com"
-	DefaultWGPort     = 2408
 
 	keyTypeWG     = "curve25519"
 	tunTypeWG     = "wireguard"
@@ -127,15 +123,13 @@ func (c *Client) doAPI(method, suffix string, token string, payload any) ([]byte
 	return lastBody, lastStatus, nil
 }
 
-// Register creates a new WARP account using the requested protocol (default: MASQUE).
+// Register creates a new MASQUE WARP account.
 func (c *Client) Register(name, protocol, endpoint string, endpointPort uint16, sni string) (*store.Account, error) {
 	switch strings.ToLower(strings.TrimSpace(protocol)) {
-	case store.ProtocolWireGuard:
-		return c.RegisterWireGuard(name, endpoint, endpointPort)
 	case "", store.ProtocolMASQUE:
 		return c.RegisterMASQUE(name, endpoint, endpointPort, sni)
 	default:
-		return nil, fmt.Errorf("unsupported protocol %q (must be 'masque' or 'wireguard')", protocol)
+		return nil, fmt.Errorf("unsupported protocol %q (only 'masque' is supported)", protocol)
 	}
 }
 
@@ -286,82 +280,7 @@ func (c *Client) EnrollMASQUE(acc store.Account, endpoint string, endpointPort u
 	return &result, nil
 }
 
-// RegisterWireGuard registers a legacy WireGuard WARP account.
-func (c *Client) RegisterWireGuard(name string, endpoint string, endpointPort uint16) (*store.Account, error) {
-	kp, err := GenerateKeyPair()
-	if err != nil {
-		return nil, fmt.Errorf("generate key pair: %w", err)
-	}
-	serial, err := generateRandomSerial()
-	if err != nil {
-		return nil, fmt.Errorf("generate serial: %w", err)
-	}
-
-	reqBody := RegisterRequest{
-		Key:       kp.PublicKey,
-		InstallID: "",
-		FCMToken:  "",
-		Tos:       time.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
-		Model:     "PC",
-		Serial:    serial,
-		KeyType:   keyTypeWG,
-		TunType:   tunTypeWG,
-		Type:      "Android",
-		Locale:    "en_US",
-	}
-
-	respBody, status, err := c.doAPI(http.MethodPost, "reg", "", reqBody)
-	if err != nil {
-		return nil, fmt.Errorf("register request: %w", err)
-	}
-	if status != http.StatusOK {
-		return nil, formatAPIError("register failed", status, respBody)
-	}
-
-	var regResp RegisterResponse
-	if err := json.Unmarshal(respBody, &regResp); err != nil {
-		return nil, fmt.Errorf("decode response: %w", err)
-	}
-
-	reserved, err := decodeClientID(regResp.Config.ClientID)
-	if err != nil {
-		return nil, fmt.Errorf("decode client_id: %w", err)
-	}
-
-	var peerPubKey string
-	if len(regResp.Config.Peers) > 0 {
-		peerPubKey = regResp.Config.Peers[0].PublicKey
-	}
-
-	endpoint = strings.TrimSpace(endpoint)
-	if endpoint == "" {
-		endpoint = DefaultWGEndpoint
-	}
-	if endpointPort == 0 {
-		endpointPort = DefaultWGPort
-	}
-
-	account := &store.Account{
-		ID:            regResp.ID,
-		Name:          name,
-		Protocol:      store.ProtocolWireGuard,
-		PrivateKey:    kp.PrivateKey,
-		PublicKey:     kp.PublicKey,
-		PeerPublicKey: peerPubKey,
-		Endpoint:      endpoint,
-		EndpointPort:  endpointPort,
-		IPv4:          ensureCIDR(regResp.Config.Interface.Addresses.V4, "/32"),
-		IPv6:          ensureCIDR(regResp.Config.Interface.Addresses.V6, "/128"),
-		Reserved:      reserved,
-		Token:         regResp.Token,
-		Enabled:       true,
-		CreatedAt:     time.Now().UTC(),
-	}
-
-	return account, nil
-}
-
-// RegisterGoolPair registers two WARP accounts as a gool (WARP-in-WARP) pair.
+// RegisterGoolPair registers two MASQUE WARP accounts as a gool (MASQUE-in-MASQUE) pair.
 // The outer account acts as the underlying tunnel; the inner account routes through it.
 // Caller is responsible for persisting both returned accounts.
 func (c *Client) RegisterGoolPair(name, protocol, endpoint string, port uint16, sni string) (outer, inner *store.Account, err error) {
@@ -406,17 +325,6 @@ func extractEndpointHost(raw string) string {
 		return host
 	}
 	return strings.Trim(raw, "[]")
-}
-
-func decodeClientID(clientID string) ([]uint8, error) {
-	decoded, err := base64.StdEncoding.DecodeString(clientID)
-	if err != nil {
-		return nil, err
-	}
-	if len(decoded) < 3 {
-		return nil, fmt.Errorf("client_id too short: %d bytes", len(decoded))
-	}
-	return []uint8{decoded[0], decoded[1], decoded[2]}, nil
 }
 
 // ensureCIDR appends the default suffix if addr has no '/' prefix length.

@@ -1,37 +1,54 @@
 package web
 
 import (
-	"embed"
-	"encoding/base64"
-	"io/fs"
+	"context"
+	"crypto/subtle"
 	"log/slog"
+	"net"
 	"net/http"
-	"strings"
+	"time"
 )
 
-//go:embed static
-var staticFS embed.FS
-
 type Server struct {
-	handler *Handler
-	addr    string
-	user    string
-	pass    string
+	handler  *Handler
+	addr     string
+	authFunc func() (user, pass string)
+	httpSrv  *http.Server
 }
 
-func NewServer(addr, user, pass string, handler *Handler) *Server {
-	return &Server{
-		handler: handler,
-		addr:    addr,
-		user:    user,
-		pass:    pass,
+func NewServer(addr string, authFunc func() (string, string), handler *Handler) *Server {
+	s := &Server{
+		handler:  handler,
+		addr:     addr,
+		authFunc: authFunc,
 	}
+	s.httpSrv = &http.Server{
+		Addr:              addr,
+		Handler:           s.routes(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+	}
+	return s
 }
 
-func (s *Server) ListenAndServe() error {
+func (s *Server) Handler() http.Handler {
+	return s.httpSrv.Handler
+}
+
+func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 
-	// API routes (protected by auth)
+	// Unauthenticated health probe & auth discovery
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+	mux.HandleFunc("GET /api/auth/info", func(w http.ResponseWriter, r *http.Request) {
+		user, _ := s.credentials()
+		writeJSON(w, http.StatusOK, map[string]bool{"auth_required": user != ""})
+	})
+
+	// API routes (protected by auth whenever WebUser is non-empty)
 	apiMux := http.NewServeMux()
 	apiMux.HandleFunc("POST /api/login", s.handler.Login)
 	apiMux.HandleFunc("GET /api/status", s.handler.GetStatus)
@@ -48,50 +65,60 @@ func (s *Server) ListenAndServe() error {
 	apiMux.HandleFunc("POST /api/engine/restart", s.handler.RestartEngine)
 	apiMux.HandleFunc("POST /api/engine/mode", s.handler.SwitchMode)
 	apiMux.HandleFunc("GET /api/version", s.handler.GetVersion)
-	apiMux.HandleFunc("GET /api/update/check", s.handler.CheckUpdate)
-	apiMux.HandleFunc("POST /api/update", s.handler.TriggerUpdate)
+	apiMux.HandleFunc("GET /api/update/status", s.handler.GetUpdateStatus)
+	apiMux.HandleFunc("POST /api/update/check", s.handler.CheckUpdate)
+	apiMux.HandleFunc("POST /api/update/apply", s.handler.ApplyUpdate)
+	apiMux.HandleFunc("POST /api/update/dismiss", s.handler.DismissUpdate)
 	apiMux.HandleFunc("GET /api/logs", s.handler.StreamLogs)
 
-	if s.user != "" {
-		mux.Handle("/api/", s.basicAuth(apiMux))
-	} else {
-		mux.Handle("/api/", apiMux)
-	}
+	mux.Handle("/api/", s.basicAuth(apiMux))
 
-	// Static files (no auth)
-	staticContent, _ := fs.Sub(staticFS, "static")
-	fileServer := http.FileServer(http.FS(staticContent))
-	mux.Handle("/", fileServer)
+	// Embedded SPA static files
+	mux.Handle("/", spaHandler())
 
-	// CORS wrapper
-	handler := s.cors(mux)
+	return s.cors(mux)
+}
 
+func (s *Server) ListenAndServe() error {
 	slog.Info("WebUI server starting", "addr", s.addr)
-	return http.ListenAndServe(s.addr, handler)
+	return s.httpSrv.ListenAndServe()
+}
+
+func (s *Server) Serve(ln net.Listener) error {
+	slog.Info("WebUI server starting", "addr", ln.Addr().String())
+	return s.httpSrv.Serve(ln)
+}
+
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.handler.stopStreams()
+	return s.httpSrv.Shutdown(ctx)
+}
+
+func (s *Server) credentials() (string, string) {
+	if s.authFunc == nil {
+		return "", ""
+	}
+	return s.authFunc()
 }
 
 func (s *Server) basicAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Skip auth for CORS preflight
-		if r.Method == "OPTIONS" {
+		if r.Method == http.MethodOptions {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		expectedUser, expectedPass := s.credentials()
+		if expectedUser == "" {
 			next.ServeHTTP(w, r)
 			return
 		}
 
 		user, pass, ok := r.BasicAuth()
 
-		// EventSource (SSE) cannot send custom headers; accept ?auth= query param as fallback
-		if !ok {
-			if authParam := r.URL.Query().Get("auth"); authParam != "" {
-				if decoded, err := base64.StdEncoding.DecodeString(authParam); err == nil {
-					if parts := strings.SplitN(string(decoded), ":", 2); len(parts) == 2 {
-						user, pass, ok = parts[0], parts[1], true
-					}
-				}
-			}
-		}
-
-		if !ok || user != s.user || pass != s.pass {
+		userOK := subtle.ConstantTimeCompare([]byte(user), []byte(expectedUser)) == 1
+		passOK := subtle.ConstantTimeCompare([]byte(pass), []byte(expectedPass)) == 1
+		if !ok || !userOK || !passOK {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
 		}
@@ -108,7 +135,7 @@ func (s *Server) cors(next http.Handler) http.Handler {
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 			w.Header().Set("Access-Control-Allow-Credentials", "true")
 		}
-		if r.Method == "OPTIONS" {
+		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
