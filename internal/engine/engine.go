@@ -6,13 +6,13 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/lieyan/warp-proxies/internal/store"
-	"github.com/lieyan/warp-proxies/internal/warp"
 )
 
 // ErrNoAccounts is returned when there are no enabled MASQUE accounts.
@@ -54,38 +54,22 @@ func parseAccountAddresses(acc store.Account) ([]netip.Prefix, error) {
 	return addresses, nil
 }
 
-func makeMASQUETunnelConfig(acc store.Account, tag string, mtu uint32, outer *MASQUETunnel) (MASQUETunnelConfig, error) {
+func makeMASQUETunnelConfig(acc store.Account, tag string) (MASQUETunnelConfig, error) {
 	addresses, err := parseAccountAddresses(acc)
 	if err != nil {
 		return MASQUETunnelConfig{}, err
 	}
 
-	endpoint := acc.Endpoint
-	if endpoint == "" {
-		endpoint = warp.DefaultMASQUEEndpoint
-	}
-	port := acc.EndpointPort
-	if port == 0 {
-		port = warp.DefaultMASQUEPort
-	}
-	sni := acc.SNI
-	if sni == "" {
-		sni = warp.DefaultMASQUESNI
-	}
-
 	return MASQUETunnelConfig{
 		AccountID:     acc.ID,
 		Tag:           tag,
-		Server:        endpoint,
-		ServerPort:    port,
-		SNI:           sni,
+		Server:        acc.Endpoint,
+		ServerPort:    acc.EndpointPort,
+		SNI:           acc.SNI,
 		PrivateKey:    acc.PrivateKey,
 		PeerPublicKey: acc.PeerPublicKey,
 		LocalAddress:  addresses,
-		MTU:           mtu,
-		Keepalive:     30 * time.Second,
 		FallbackH2:    true,
-		Outer:         outer,
 	}, nil
 }
 
@@ -94,15 +78,18 @@ func makeMASQUETunnelConfig(acc store.Account, tag string, mtu uint32, outer *MA
 type Engine struct {
 	mu         sync.Mutex
 	running    bool
-	buildCfg   func() ([]store.Account, store.Settings)
+	buildCfg   func() store.EngineConfig
 	logLevel   *slog.LevelVar
 	tunnels    []*MASQUETunnel
 	balancer   *Balancer
 	socksProxy *ProxyServer
 	httpProxy  *ProxyServer
+
+	// Last successfully applied configuration, used if a restart fails.
+	active store.EngineConfig
 }
 
-func New(buildCfg func() ([]store.Account, store.Settings), logLevel *slog.LevelVar) *Engine {
+func New(buildCfg func() store.EngineConfig, logLevel *slog.LevelVar) *Engine {
 	return &Engine{
 		buildCfg: buildCfg,
 		logLevel: logLevel,
@@ -112,41 +99,36 @@ func New(buildCfg func() ([]store.Account, store.Settings), logLevel *slog.Level
 func (e *Engine) Start() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.startLocked()
+	if e.running {
+		return nil
+	}
+	return e.applyLocked(e.buildCfg())
 }
 
-func (e *Engine) startLocked() error {
-	accounts, settings := e.buildCfg()
-	if e.logLevel != nil {
-		e.logLevel.Set(ParseLogLevel(settings.LogLevel))
-	}
-
-	tunnels, selectable, err := buildAndStartTunnels(accounts)
-	if err != nil {
-		if errors.Is(err, ErrNoAccounts) {
-			slog.Info("no enabled MASQUE accounts, engine idle")
-			return nil
+func (e *Engine) applyLocked(cfg store.EngineConfig) error {
+	accounts, settings := cfg.Accounts, cfg.Settings
+	tunnels, err := buildAndStartTunnels(accounts)
+	if errors.Is(err, ErrNoAccounts) {
+		if err := e.stopLocked(); err != nil {
+			return err
 		}
+		cfg.Accounts = nil
+		e.active = cfg
+		if e.logLevel != nil {
+			e.logLevel.Set(ParseLogLevel(settings.LogLevel))
+		}
+		slog.Info("no enabled MASQUE accounts, engine idle")
+		return nil
+	}
+	if err != nil {
 		return err
 	}
 
-	cleanup := func(bal *Balancer, proxies ...*ProxyServer) {
-		for _, p := range proxies {
-			if p != nil {
-				_ = p.Close()
-			}
-		}
-		if bal != nil {
-			bal.Close()
-		}
-		closeTunnelsReverse(tunnels)
-	}
-
-	allOutbounds := make([]Outbound, len(tunnels))
+	selectable := make([]Outbound, len(tunnels))
 	for i, t := range tunnels {
-		allOutbounds[i] = t
+		selectable[i] = t
 	}
-	bal, err := NewBalancer(selectable, allOutbounds, BalancerConfig{
+	bal, err := NewBalancer(selectable, BalancerConfig{
 		Mode:             settings.RotationMode,
 		FixedAccountID:   settings.FixedAccountID,
 		URLTestURL:       settings.URLTestURL,
@@ -155,38 +137,30 @@ func (e *Engine) startLocked() error {
 		RandomInterval:   time.Duration(settings.RandomInterval) * time.Second,
 	})
 	if err != nil {
-		cleanup(nil)
+		closeTunnels(tunnels)
 		return fmt.Errorf("create balancer: %w", err)
 	}
+	socks, mixed, err := e.replaceListenersLocked(settings)
+	if err != nil {
+		bal.Close()
+		closeTunnels(tunnels)
+		return err
+	}
+
+	if e.logLevel != nil {
+		e.logLevel.Set(ParseLogLevel(settings.LogLevel))
+	}
+	if socks != nil {
+		e.socksProxy = newProxyServer("socks5", socks, proxyProtocolSOCKS5, settings.ProxyUser, settings.ProxyPass, bal)
+	}
+	if mixed != nil {
+		e.httpProxy = newProxyServer("http-mixed", mixed, proxyProtocolMixed, settings.ProxyUser, settings.ProxyPass, bal)
+	}
 	bal.Start()
-
-	proxyHost := settings.ProxyHost
-	if proxyHost == "" {
-		proxyHost = "127.0.0.1"
-	}
-
-	var socksProxy, httpProxy *ProxyServer
-	if settings.SocksPort > 0 {
-		addr := net.JoinHostPort(proxyHost, strconv.Itoa(int(settings.SocksPort)))
-		socksProxy, err = startProxyServer("socks5", addr, proxyProtocolSOCKS5, settings.ProxyUser, settings.ProxyPass, bal)
-		if err != nil {
-			cleanup(bal)
-			return err
-		}
-	}
-	if settings.HTTPPort > 0 {
-		addr := net.JoinHostPort(proxyHost, strconv.Itoa(int(settings.HTTPPort)))
-		httpProxy, err = startProxyServer("http-mixed", addr, proxyProtocolMixed, settings.ProxyUser, settings.ProxyPass, bal)
-		if err != nil {
-			cleanup(bal, socksProxy)
-			return err
-		}
-	}
-
+	cfg.Accounts = slices.Clone(accounts)
+	e.active = cfg
 	e.tunnels = tunnels
 	e.balancer = bal
-	e.socksProxy = socksProxy
-	e.httpProxy = httpProxy
 	e.running = true
 
 	slog.Info("MASQUE engine started",
@@ -197,96 +171,93 @@ func (e *Engine) startLocked() error {
 	return nil
 }
 
-func buildAndStartTunnels(accounts []store.Account) ([]*MASQUETunnel, []Outbound, error) {
-	if len(accounts) == 0 {
-		return nil, nil, ErrNoAccounts
+// Reserve new ports before stopping a healthy engine. Only ports held by our
+// own listeners have to wait until after shutdown (including a port swap).
+func (e *Engine) replaceListenersLocked(settings store.Settings) (net.Listener, net.Listener, error) {
+	if settings.SocksPort != 0 && settings.SocksPort == settings.HTTPPort {
+		return nil, nil, errors.New("SOCKS5 and HTTP listeners require different ports")
 	}
-
-	accountByID := make(map[string]store.Account, len(accounts))
-	outerIDSet := make(map[string]bool)
-	for _, acc := range accounts {
-		accountByID[acc.ID] = acc
-		if acc.GoolOuterID != "" {
-			outerIDSet[acc.GoolOuterID] = true
+	host := settings.ProxyHost
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	var socks, mixed net.Listener
+	bind := func(ln *net.Listener, name string, port uint16) error {
+		if port == 0 || *ln != nil {
+			return nil
 		}
-	}
-
-	var (
-		tunnels    []*MASQUETunnel
-		selectable []Outbound
-		tagCount   = make(map[string]int)
-	)
-
-	startOne := func(acc store.Account, tag string, mtu uint32, outer *MASQUETunnel) (*MASQUETunnel, error) {
-		cfg, err := makeMASQUETunnelConfig(acc, tag, mtu, outer)
+		if e.running && (port == e.active.Settings.SocksPort || port == e.active.Settings.HTTPPort) {
+			return nil
+		}
+		addr := net.JoinHostPort(host, strconv.Itoa(int(port)))
+		l, err := net.Listen("tcp", addr)
 		if err != nil {
-			return nil, err
+			return fmt.Errorf("listen %s on %s: %w", name, addr, err)
 		}
-		t, err := NewMASQUETunnel(cfg)
-		if err != nil {
-			return nil, err
-		}
-		if err := t.Start(); err != nil {
-			return nil, err
-		}
-		tunnels = append(tunnels, t)
-		return t, nil
+		*ln = l
+		return nil
 	}
+	bindBoth := func() error {
+		if err := bind(&socks, "socks5", settings.SocksPort); err != nil {
+			return err
+		}
+		return bind(&mixed, "http-mixed", settings.HTTPPort)
+	}
+	err := bindBoth()
+	if err == nil && e.running {
+		if err = e.stopLocked(); err == nil {
+			err = bindBoth()
+		}
+	}
+	if err != nil {
+		if socks != nil {
+			_ = socks.Close()
+		}
+		if mixed != nil {
+			_ = mixed.Close()
+		}
+		return nil, nil, err
+	}
+	return socks, mixed, nil
+}
 
+func buildAndStartTunnels(accounts []store.Account) ([]*MASQUETunnel, error) {
+	tunnels := make([]*MASQUETunnel, 0, len(accounts))
+	tagCount := make(map[string]int, len(accounts))
 	for _, acc := range accounts {
-		if !acc.Enabled || outerIDSet[acc.ID] {
+		if !acc.Enabled {
 			continue
 		}
 		if acc.EffectiveProtocol() != store.ProtocolMASQUE {
 			slog.Warn("skipping legacy WireGuard account; enroll it to MASQUE to use",
-				"name", acc.Name,
-				"id", acc.ID,
-			)
+				"name", acc.Name, "id", acc.ID)
 			continue
 		}
-
-		if acc.GoolOuterID != "" {
-			innerTag := nextTag(tagCount, fmt.Sprintf("masque-%s", acc.Name))
-			outerAcc, outerFound := accountByID[acc.GoolOuterID]
-
-			if !outerFound || !outerAcc.Enabled || outerAcc.EffectiveProtocol() != store.ProtocolMASQUE {
-				slog.Warn("skipping Gool pair: MASQUE outer is unavailable", "inner", acc.Name, "outer_id", acc.GoolOuterID)
-				continue
-			}
-			outerTag := nextTag(tagCount, fmt.Sprintf("masque-%s-outer", outerAcc.Name))
-			outerTunnel, err := startOne(outerAcc, outerTag, 1280, nil)
-			if err != nil {
-				closeTunnelsReverse(tunnels)
-				return nil, nil, fmt.Errorf("start outer tunnel %s: %w", outerTag, err)
-			}
-			innerTunnel, err := startOne(acc, innerTag, 1200, outerTunnel)
-			if err != nil {
-				closeTunnelsReverse(tunnels)
-				return nil, nil, fmt.Errorf("start inner tunnel %s: %w", innerTag, err)
-			}
-			selectable = append(selectable, innerTunnel)
-		} else {
-			tag := nextTag(tagCount, fmt.Sprintf("masque-%s", acc.Name))
-			t, err := startOne(acc, tag, 1280, nil)
-			if err != nil {
-				closeTunnelsReverse(tunnels)
-				return nil, nil, fmt.Errorf("start tunnel %s: %w", tag, err)
-			}
-			selectable = append(selectable, t)
+		tag := nextTag(tagCount, "masque-"+acc.Name)
+		cfg, err := makeMASQUETunnelConfig(acc, tag)
+		if err != nil {
+			closeTunnels(tunnels)
+			return nil, err
 		}
+		tunnel, err := NewMASQUETunnel(cfg)
+		if err == nil {
+			err = tunnel.Start()
+		}
+		if err != nil {
+			closeTunnels(tunnels)
+			return nil, fmt.Errorf("start tunnel %s: %w", tag, err)
+		}
+		tunnels = append(tunnels, tunnel)
 	}
-
-	if len(selectable) == 0 {
-		closeTunnelsReverse(tunnels)
-		return nil, nil, ErrNoAccounts
+	if len(tunnels) == 0 {
+		return nil, ErrNoAccounts
 	}
-
-	return tunnels, selectable, nil
+	return tunnels, nil
 }
 
-func closeTunnelsReverse(tunnels []*MASQUETunnel) {
-	for i := len(tunnels) - 1; i >= 0; i-- {
-		_ = tunnels[i].Close()
+func closeTunnels(tunnels []*MASQUETunnel) {
+	for _, tunnel := range tunnels {
+		_ = tunnel.Close()
 	}
 }
 
@@ -297,6 +268,7 @@ func (e *Engine) Stop() error {
 }
 
 func (e *Engine) stopLocked() error {
+	e.active = store.EngineConfig{}
 	if !e.running && e.balancer == nil && len(e.tunnels) == 0 {
 		return nil
 	}
@@ -313,7 +285,7 @@ func (e *Engine) stopLocked() error {
 		e.balancer = nil
 	}
 	if len(e.tunnels) > 0 {
-		closeTunnelsReverse(e.tunnels)
+		closeTunnels(e.tunnels)
 		e.tunnels = nil
 	}
 	e.running = false
@@ -321,15 +293,54 @@ func (e *Engine) stopLocked() error {
 	return nil
 }
 
-func (e *Engine) Restart() {
+func (e *Engine) Restart() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if err := e.stopLocked(); err != nil {
-		slog.Warn("error stopping engine", "err", err)
+	cfg, previous := e.buildCfg(), e.active
+	if err := e.applyLocked(cfg); err != nil {
+		if e.running {
+			return fmt.Errorf("previous configuration still running: %w", err)
+		}
+		if len(previous.Accounts) == 0 {
+			return err
+		}
+		if restoreErr := e.applyLocked(previous); restoreErr != nil {
+			return errors.Join(err, fmt.Errorf("restore previous configuration: %w", restoreErr))
+		}
+		return fmt.Errorf("restored previous engine configuration after restart failed: %w", err)
 	}
-	if err := e.startLocked(); err != nil {
-		slog.Error("error starting engine", "err", err)
+	return nil
+}
+
+// Status describes the applied configuration, even if a later restart failed.
+type Status struct {
+	Running, PendingRestart bool
+	Current, Mode           string
+	Selectable              int
+	SocksAddr, HTTPAddr     string
+}
+
+// Status takes one snapshot so that a restart cannot mix old listeners with
+// the new balancer. Comparing revisions keeps polling independent of pool size.
+func (e *Engine) Status(revision string, settings store.Settings) Status {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	status := Status{
+		Running:        e.running,
+		PendingRestart: e.active.AccountsRevision != revision || e.active.Settings != settings.EngineSettings(),
 	}
+	if e.balancer != nil {
+		status.Current = e.balancer.CurrentTag()
+		status.Mode = e.balancer.Mode()
+		status.Selectable = len(e.balancer.selectable)
+	}
+	if e.socksProxy != nil {
+		status.SocksAddr = e.socksProxy.Addr().String()
+	}
+	if e.httpProxy != nil {
+		status.HTTPAddr = e.httpProxy.Addr().String()
+	}
+	return status
 }
 
 func (e *Engine) IsRunning() bool {
@@ -356,14 +367,4 @@ func (e *Engine) OutboundByAccountID(accountID string) (Outbound, bool) {
 		return nil, false
 	}
 	return bal.OutboundByAccountID(accountID)
-}
-
-func (e *Engine) OutboundByTag(tag string) (Outbound, bool) {
-	e.mu.Lock()
-	bal := e.balancer
-	e.mu.Unlock()
-	if bal == nil {
-		return nil, false
-	}
-	return bal.OutboundByTag(tag)
 }

@@ -14,6 +14,9 @@ import (
 	"time"
 )
 
+// Limit simultaneous cold tunnel handshakes and DNS queries during a sweep.
+const maxConcurrentProbes = 16
+
 // Outbound represents a single MASQUE tunnel (or mock tunnel in tests) capable
 // of dialing TCP/UDP connections, opening UDP packet sockets, resolving DNS,
 // and forwarding HTTP requests.
@@ -42,21 +45,18 @@ type Balancer struct {
 	cfg        BalancerConfig
 	selectable []Outbound
 	byAccount  map[string]Outbound
-	byTag      map[string]Outbound
 
 	selected atomic.Int64  // current index into selectable (used by urltest, random, fixed)
 	rrIndex  atomic.Uint64 // round-robin counter
 
-	mu        sync.RWMutex
-	latencies map[string]time.Duration
-
-	ctx       context.Context
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	closeOnce sync.Once
+	mu      sync.Mutex
+	started bool
+	ctx     context.Context
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
 }
 
-func NewBalancer(selectable []Outbound, all []Outbound, cfg BalancerConfig) (*Balancer, error) {
+func NewBalancer(selectable []Outbound, cfg BalancerConfig) (*Balancer, error) {
 	if len(selectable) == 0 {
 		return nil, ErrNoAccounts
 	}
@@ -80,22 +80,10 @@ func NewBalancer(selectable []Outbound, all []Outbound, cfg BalancerConfig) (*Ba
 		cfg.RandomInterval = time.Second
 	}
 
-	byAccount := make(map[string]Outbound, len(all))
-	byTag := make(map[string]Outbound, len(all))
-	for _, out := range all {
-		if out.AccountID() != "" {
-			byAccount[out.AccountID()] = out
-		}
-		if out.Tag() != "" {
-			byTag[out.Tag()] = out
-		}
-	}
+	byAccount := make(map[string]Outbound, len(selectable))
 	for _, out := range selectable {
-		if out.AccountID() != "" {
-			byAccount[out.AccountID()] = out
-		}
-		if out.Tag() != "" {
-			byTag[out.Tag()] = out
+		if id := out.AccountID(); id != "" {
+			byAccount[id] = out
 		}
 	}
 
@@ -104,8 +92,6 @@ func NewBalancer(selectable []Outbound, all []Outbound, cfg BalancerConfig) (*Ba
 		cfg:        cfg,
 		selectable: append([]Outbound(nil), selectable...),
 		byAccount:  byAccount,
-		byTag:      byTag,
-		latencies:  make(map[string]time.Duration),
 		ctx:        ctx,
 		cancel:     cancel,
 	}
@@ -134,27 +120,25 @@ func NewBalancer(selectable []Outbound, all []Outbound, cfg BalancerConfig) (*Ba
 // Start launches any background goroutines required by the balancer mode
 // ("random" rotation ticker or "urltest" latency probes).
 func (b *Balancer) Start() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.started || b.ctx.Err() != nil || len(b.selectable) <= 1 {
+		return
+	}
+	b.started = true
 	switch b.cfg.Mode {
 	case "random":
-		if len(b.selectable) <= 1 {
-			return
-		}
-		b.wg.Add(1)
-		go b.runRandomLoop()
+		b.wg.Go(b.runRandomLoop)
 	case "urltest":
-		if len(b.selectable) <= 1 {
-			return
-		}
-		b.wg.Add(1)
-		go b.runURLTestLoop()
+		b.wg.Go(b.runURLTestLoop)
 	}
 }
 
 func (b *Balancer) Close() {
-	b.closeOnce.Do(func() {
-		b.cancel()
-		b.wg.Wait()
-	})
+	b.mu.Lock()
+	b.cancel()
+	b.mu.Unlock()
+	b.wg.Wait()
 }
 
 func (b *Balancer) Mode() string { return b.cfg.Mode }
@@ -196,13 +180,7 @@ func (b *Balancer) OutboundByAccountID(accountID string) (Outbound, bool) {
 	return out, ok
 }
 
-func (b *Balancer) OutboundByTag(tag string) (Outbound, bool) {
-	out, ok := b.byTag[tag]
-	return out, ok
-}
-
 func (b *Balancer) runRandomLoop() {
-	defer b.wg.Done()
 	ticker := time.NewTicker(b.cfg.RandomInterval)
 	defer ticker.Stop()
 
@@ -219,42 +197,39 @@ func (b *Balancer) runRandomLoop() {
 }
 
 func (b *Balancer) runURLTestLoop() {
-	defer b.wg.Done()
-
-	// Run an initial probe immediately, then periodically.
-	b.probeAll()
-
-	ticker := time.NewTicker(b.cfg.URLTestInterval)
-	defer ticker.Stop()
-
+	// Measure the interval from the end of each sweep. A ticker would
+	// immediately start another if this pool took longer than one interval.
+	timer := time.NewTimer(0)
+	defer timer.Stop()
 	for {
 		select {
 		case <-b.ctx.Done():
 			return
-		case <-ticker.C:
+		case <-timer.C:
 			b.probeAll()
+			timer.Reset(b.cfg.URLTestInterval)
 		}
 	}
 }
 
 func (b *Balancer) probeAll() {
 	type result struct {
-		idx int
-		tag string
 		rtt time.Duration
 		err error
 	}
-
 	results := make([]result, len(b.selectable))
 	var wg sync.WaitGroup
-
-	for i, out := range b.selectable {
-		wg.Add(1)
-		go func(idx int, o Outbound) {
-			defer wg.Done()
-			rtt, err := probeOutbound(b.ctx, o, b.cfg.URLTestURL, 5*time.Second)
-			results[idx] = result{idx: idx, tag: o.Tag(), rtt: rtt, err: err}
-		}(i, out)
+	var next atomic.Uint64
+	for range min(maxConcurrentProbes, len(b.selectable)) {
+		wg.Go(func() {
+			for b.ctx.Err() == nil {
+				idx := int(next.Add(1) - 1)
+				if idx >= len(b.selectable) {
+					return
+				}
+				results[idx].rtt, results[idx].err = probeOutbound(b.ctx, b.selectable[idx], b.cfg.URLTestURL, 5*time.Second)
+			}
+		})
 	}
 	wg.Wait()
 
@@ -268,25 +243,22 @@ func (b *Balancer) probeAll() {
 	var curRTT time.Duration
 	curOK := false
 
-	b.mu.Lock()
-	for _, res := range results {
+	for idx, res := range results {
+		tag := b.selectable[idx].Tag()
 		if res.err != nil {
-			delete(b.latencies, res.tag)
-			slog.Debug("urltest probe failed", "tag", res.tag, "err", res.err)
+			slog.Debug("urltest probe failed", "tag", tag, "err", res.err)
 			continue
 		}
-		b.latencies[res.tag] = res.rtt
-		slog.Debug("urltest probe ok", "tag", res.tag, "rtt_ms", res.rtt.Milliseconds())
-		if res.idx == curIdx {
+		slog.Debug("urltest probe ok", "tag", tag, "rtt_ms", res.rtt.Milliseconds())
+		if idx == curIdx {
 			curOK = true
 			curRTT = res.rtt
 		}
 		if bestIdx == -1 || res.rtt < bestRTT {
-			bestIdx = res.idx
+			bestIdx = idx
 			bestRTT = res.rtt
 		}
 	}
-	b.mu.Unlock()
 
 	if bestIdx == -1 {
 		slog.Warn("urltest: all outbounds failed probe")
@@ -313,7 +285,11 @@ func probeOutbound(parent context.Context, out Outbound, targetURL string, timeo
 
 	tr := &http.Transport{
 		DisableKeepAlives: true,
-		DialContext:       out.DialContext,
+		// A single-use probe has no reason to keep a speculative dial
+		// alive after the probe times out or the balancer is stopped.
+		DialContext: func(_ context.Context, network, addr string) (net.Conn, error) {
+			return out.DialContext(ctx, network, addr)
+		},
 	}
 	defer tr.CloseIdleConnections()
 
@@ -335,8 +311,9 @@ func probeOutbound(parent context.Context, out Outbound, targetURL string, timeo
 	if err != nil {
 		return 0, err
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	resp.Body.Close()
-
+	defer resp.Body.Close()
+	if _, err := io.Copy(io.Discard, io.LimitReader(resp.Body, 4096)); err != nil {
+		return 0, err
+	}
 	return time.Since(start), nil
 }

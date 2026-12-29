@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestEffectiveProtocolAndLogLevel(t *testing.T) {
@@ -194,39 +195,56 @@ func TestUpgradePreflightAndSettingsMigration(t *testing.T) {
 	}
 }
 
-func TestGoolEnablementAndUpgradePreflight(t *testing.T) {
-	s, err := New(t.TempDir())
+func TestLegacyRoutesLoadDisabledAndBecomeIndependent(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "accounts.json")
+	const old = `[
+		{"id":"a","enabled":true,"protocol":"masque","private_key":"test-key"},
+		{"id":"b","enabled":true,"gool_outer_id":"a","token":"test-token"},
+		{"id":"c","enabled":true,"protocol":"masque"},
+		{"id":"d","enabled":true,"gool_outer_id":"missing","protocol":"masque"}
+	]`
+	if err := os.WriteFile(path, []byte(old), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckUpgrade(dir); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	outer := Account{ID: "outer", Name: "hidden", Enabled: true}
-	inner := Account{ID: "inner", Name: "pair", Protocol: ProtocolMASQUE, GoolOuterID: outer.ID}
-	if err := s.AddAccount(outer, inner); err != nil {
+	if raw, err := os.ReadFile(path); err != nil || string(raw) != old {
+		t.Fatal("startup or preflight rewrote the account file")
+	}
+	if enabled := s.GetEnabledAccounts(); len(enabled) != 1 || enabled[0].ID != "c" {
+		t.Fatal("a retired route became a direct outbound")
+	}
+	if a, ok := s.GetAccountByID("a"); !ok || a.PrivateKey != "test-key" {
+		t.Fatal("lost previous account")
+	}
+	if err := s.UpdateAccount("b", func(a *Account) { a.Enabled = true }); err != nil {
 		t.Fatal(err)
 	}
-	if len(s.GetEnabledAccounts()) != 0 || s.CheckUpgrade() != nil {
-		t.Fatal("disabled pair left its legacy outer active")
+	stats := s.AccountSummary()
+	if stats.Enabled != 2 || stats.MASQUE != 1 || stats.LegacyWG != 1 || stats.MigrationError == nil {
+		t.Fatalf("unexpected summary: %+v", stats)
 	}
-	for _, enabled := range []bool{true, false} {
-		if err := s.UpdateAccount(inner.ID, func(a *Account) { a.Enabled = enabled }); err != nil {
-			t.Fatal(err)
-		}
-		if a, _ := s.GetAccountByID(outer.ID); a.Enabled != enabled {
-			t.Fatal("Gool nodes out of sync")
-		}
-		if enabled {
-			stats := s.AccountSummary()
-			err := stats.CheckUpgrade(9097)
-			if stats.MASQUE != 0 || stats.Enabled != 2 || stats.LegacyWG != 1 ||
-				err == nil || !strings.Contains(err.Error(), `"pair"`) || !strings.Contains(err.Error(), "Clash") {
-				t.Fatalf("expected both migration steps for the visible pair and Clash, got %+v, %v", stats, err)
-			}
-		} else if err := CheckUpgrade(s.Dir()); err != nil {
-			t.Fatalf("disabled pair blocked upgrade: %v", err)
-		}
+	if raw, err := os.ReadFile(path); err != nil || strings.Contains(string(raw), "gool_outer_id") {
+		t.Fatal("retired association survived a save")
 	}
-	if _, _, err := s.RemoveAccount(inner.ID); err != nil || len(s.GetAccounts()) != 0 {
-		t.Fatalf("removing pair: %v", err)
+	s, err = New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a, _ := s.GetAccountByID("a"); a.Enabled {
+		t.Fatal("another account was enabled")
+	}
+	if _, removed, err := s.RemoveAccount("a"); err != nil || !removed {
+		t.Fatalf("single-account deletion failed: %v", err)
+	}
+	if b, ok := s.GetAccountByID("b"); !ok || !b.Enabled || b.Token != "test-token" {
+		t.Fatal("deletion affected a different account")
 	}
 }
 
@@ -256,5 +274,119 @@ func TestFailedWritesPreserveMemory(t *testing.T) {
 	}
 	if !reflect.DeepEqual(s.GetAccounts(), []Account{{ID: "a", Reserved: []byte{1}}}) {
 		t.Fatal("accounts changed on failed writes")
+	}
+}
+
+func TestCommittedAccountSnapshots(t *testing.T) {
+	s, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := s.AccountSummary().Revision
+	account := Account{ID: "one", Enabled: true, Reserved: []byte{7}}
+	if err := s.AddAccount(account); err != nil {
+		t.Fatal(err)
+	}
+	account.Reserved[0] = 99
+	s.GetAccounts()[0].Reserved[0] = 98
+	s.GetEnabledAccounts()[0].Reserved[0] = 97
+	a, _ := s.GetAccountByID("one")
+	a.Reserved[0] = 96
+	cur, _ := s.GetAccountByID("one")
+	if cur.Reserved[0] != 7 {
+		t.Fatal("account snapshot mutated through a shared slice")
+	}
+	before := s.AccountSummary()
+	if first == "" || before.Revision == first || before.Enabled != 1 || before.MigrationError == nil {
+		t.Fatalf("incorrect summary after creation: %+v", before)
+	}
+	if err := s.UpdateAccount("one", func(a *Account) { a.Enabled = false }); err != nil {
+		t.Fatal(err)
+	}
+	after := s.AccountSummary()
+	if before.Revision == after.Revision || after.Enabled != 0 || after.MigrationError != nil {
+		t.Fatalf("stale summary after edit: %+v", after)
+	}
+	s.dir = filepath.Join(s.dir, "missing")
+	if err := s.AddAccount(Account{ID: "two"}); err == nil || after != s.AccountSummary() {
+		t.Fatal("failed account save changed the published summary")
+	}
+}
+
+func TestConcurrentSettingsPatches(t *testing.T) {
+	s, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial := s.GetSettings()
+	entered, release := make(chan struct{}), make(chan struct{})
+	results := make(chan error, 2)
+	go func() {
+		_, err := s.UpdateSettings(func(next *Settings) error {
+			next.ProxyHost = "localhost"
+			close(entered)
+			<-release
+			return nil
+		})
+		results <- err
+	}()
+	<-entered
+	go func() {
+		_, err := s.UpdateSettings(func(next *Settings) error {
+			next.RotationMode = "fixed"
+			return nil
+		})
+		results <- err
+	}()
+	snapshot := make(chan Settings, 1)
+	go func() { snapshot <- s.GetSettings() }()
+	select {
+	case got := <-snapshot:
+		if got != initial {
+			t.Error("reader saw uncommitted settings")
+		}
+	case <-time.After(time.Second):
+		t.Error("reader blocked behind an in-progress write")
+	}
+	close(release)
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	reloaded, err := New(s.Dir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reloaded.GetSettings(); got.ProxyHost != "localhost" || got.RotationMode != "fixed" || got != s.GetSettings() {
+		t.Fatal("lost concurrent settings patch")
+	}
+}
+
+func TestAccountIndexAndIdenticalPatch(t *testing.T) {
+	s, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddAccount(Account{ID: "first"}, Account{ID: "last", Reserved: []byte{1, 2}, Name: "same"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := s.RemoveAccount("first"); err != nil || !ok {
+		t.Fatalf("remove first: %v, %v", ok, err)
+	}
+	if _, ok := s.GetAccountByID("first"); ok {
+		t.Fatal("removed account is still indexed")
+	}
+	s, err = New(s.Dir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := s.AccountSummary().Revision
+	s.dir = filepath.Join(s.dir, "missing")
+	if err := s.UpdateAccount("last", func(a *Account) { a.Name = "same" }); err != nil || s.AccountSummary().Revision != before {
+		t.Fatalf("identical patch wrote to disk or invalidated account list: %v", err)
+	}
+	if got, ok := s.GetAccountByID("last"); !ok || got.Name != "same" {
+		t.Fatal("account index out of sync after deletion and reload")
 	}
 }

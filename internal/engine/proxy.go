@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -48,8 +49,10 @@ const (
 	socksRepCmdNotSupported  = 0x07
 	socksRepAtypNotSupported = 0x08
 
-	proxyDialTimeout   = 30 * time.Second
-	proxyHeaderTimeout = 30 * time.Second
+	proxyDialTimeout     = 30 * time.Second
+	proxyHeaderTimeout   = 30 * time.Second
+	proxyMaxHeaderBytes  = 64 << 10
+	proxyBodyIdleTimeout = 2 * time.Minute
 )
 
 type proxyAuth struct {
@@ -84,14 +87,6 @@ type ProxyServer struct {
 	closeOnce sync.Once
 }
 
-func startProxyServer(name, listenAddr string, proto proxyProtocol, user, pass string, balancer *Balancer) (*ProxyServer, error) {
-	ln, err := net.Listen("tcp", listenAddr)
-	if err != nil {
-		return nil, fmt.Errorf("listen %s on %s: %w", name, listenAddr, err)
-	}
-	return newProxyServer(name, ln, proto, user, pass, balancer), nil
-}
-
 func newProxyServer(name string, ln net.Listener, proto proxyProtocol, user, pass string, balancer *Balancer) *ProxyServer {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &ProxyServer{
@@ -120,10 +115,13 @@ func (s *ProxyServer) Close() error {
 		s.cancel()
 		err = s.ln.Close()
 		s.mu.Lock()
-		for c := range s.conns {
+		conns := s.conns
+		s.conns = nil
+		s.mu.Unlock()
+		for c := range conns {
+			_ = c.SetDeadline(time.Now())
 			_ = c.Close()
 		}
-		s.mu.Unlock()
 		s.wg.Wait()
 	})
 	return err
@@ -147,15 +145,22 @@ func (s *ProxyServer) untrackConn(c net.Conn) {
 
 func (s *ProxyServer) acceptLoop() {
 	defer s.wg.Done()
+	var retry time.Duration
 	for {
 		conn, err := s.ln.Accept()
 		if err != nil {
 			if s.ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
 			}
-			slog.Debug("proxy accept error", "name", s.name, "err", err)
+			// Back off on persistent failures such as descriptor exhaustion.
+			retry = min(time.Second, max(5*time.Millisecond, 2*retry))
+			slog.Debug("proxy accept error", "name", s.name, "err", err, "retry", retry)
+			if !sleepContext(s.ctx, retry) {
+				return
+			}
 			continue
 		}
+		retry = 0
 
 		if !s.trackConn(conn) {
 			_ = conn.Close()
@@ -173,7 +178,8 @@ func (s *ProxyServer) acceptLoop() {
 }
 
 func (s *ProxyServer) handleConn(conn net.Conn) {
-	br := bufio.NewReaderSize(conn, 8192)
+	input := &io.LimitedReader{R: conn, N: math.MaxInt64}
+	br := bufio.NewReaderSize(input, 8192)
 	bconn := &bufferedConn{Conn: conn, r: br}
 
 	switch s.proto {
@@ -190,7 +196,7 @@ func (s *ProxyServer) handleConn(conn net.Conn) {
 			s.serveSOCKS5(bconn, br)
 			return
 		}
-		s.serveHTTP(bconn, br)
+		s.serveHTTP(bconn, input)
 	}
 }
 
@@ -304,6 +310,10 @@ func (s *ProxyServer) handleSOCKS5Connect(conn *bufferedConn, host string, port 
 		return
 	}
 	defer upstream.Close()
+	if !s.trackConn(upstream) {
+		return
+	}
+	defer s.untrackConn(upstream)
 
 	var bound netip.AddrPort
 	if ta, ok := upstream.LocalAddr().(*net.TCPAddr); ok && ta != nil {
@@ -340,10 +350,17 @@ func (s *ProxyServer) handleSOCKS5UDPAssociate(ctrlConn net.Conn) {
 	}
 
 	relayCtx, relayCancel := context.WithCancel(s.ctx)
-	defer relayCancel()
+	var wg sync.WaitGroup
+	defer func() {
+		relayCancel()
+		_ = ctrlConn.Close()
+		wg.Wait()
+	}()
 
-	// Close the UDP socket as soon as the TCP control connection closes.
-	go func() {
+	// The control stream owns the lifetime of all three packet sockets. A
+	// blocked upstream WriteTo must also be interrupted on cancellation.
+	context.AfterFunc(relayCtx, func() { _ = localUDP.Close() })
+	wg.Go(func() {
 		defer relayCancel()
 		var buf [64]byte
 		for {
@@ -351,113 +368,99 @@ func (s *ProxyServer) handleSOCKS5UDPAssociate(ctrlConn net.Conn) {
 				return
 			}
 		}
-	}()
-	go func() {
-		<-relayCtx.Done()
-		_ = localUDP.Close()
-	}()
-
+	})
 	var (
 		clientMu   sync.RWMutex
-		clientAddr *net.UDPAddr
-		upMu       sync.Mutex
-		upV4       net.PacketConn
-		upV6       net.PacketConn
-		upWG       sync.WaitGroup
+		clientAddr netip.AddrPort
+		clientIP   netip.Addr
+		upV4, upV6 net.PacketConn
 	)
-	defer func() {
-		upMu.Lock()
-		if upV4 != nil {
-			_ = upV4.Close()
-		}
-		if upV6 != nil {
-			_ = upV6.Close()
-		}
-		upMu.Unlock()
-		upWG.Wait()
-	}()
+	if remote, ok := ctrlConn.RemoteAddr().(*net.TCPAddr); ok && remote != nil {
+		clientIP = remote.AddrPort().Addr().Unmap()
+	}
 
 	getUpstream := func(target netip.AddrPort) (net.PacketConn, error) {
-		isV6 := target.Addr().Unmap().Is6()
-		upMu.Lock()
-		defer upMu.Unlock()
-		if isV6 && upV6 != nil {
-			return upV6, nil
+		slot := &upV4
+		if target.Addr().Is6() {
+			slot = &upV6
 		}
-		if !isV6 && upV4 != nil {
-			return upV4, nil
+		if *slot != nil {
+			return *slot, nil
 		}
 		pc, err := out.ListenPacket(relayCtx, target)
 		if err != nil {
 			return nil, err
 		}
-		if isV6 {
-			upV6 = pc
-		} else {
-			upV4 = pc
-		}
-		upWG.Add(1)
-		go func(upstream net.PacketConn) {
-			defer upWG.Done()
-			buf := make([]byte, 65535)
+		*slot = pc
+		context.AfterFunc(relayCtx, func() {
+			_ = pc.SetDeadline(time.Now())
+			_ = pc.Close()
+		})
+		wg.Go(func() {
+			defer relayCancel()
+			buf := make([]byte, udpHeadroom+65535)
 			for {
-				n, raddr, readErr := upstream.ReadFrom(buf)
-				if readErr != nil {
+				n, raddr, err := pc.ReadFrom(buf[udpHeadroom:])
+				if err != nil {
 					return
 				}
-				clientMu.RLock()
-				dst := clientAddr
-				clientMu.RUnlock()
-				if dst == nil {
+				src, ok := raddr.(*net.UDPAddr)
+				if !ok || src == nil {
 					continue
 				}
-				udpSrc, ok := raddr.(*net.UDPAddr)
-				if !ok || udpSrc == nil {
-					continue
-				}
-				pkt := encodeSOCKS5UDP(udpSrc.AddrPort(), buf[:n])
+				pkt := prependSOCKS5UDP(src.AddrPort(), buf[:udpHeadroom+n])
 				if len(pkt) > 0 {
-					_, _ = localUDP.WriteToUDP(pkt, dst)
+					clientMu.RLock()
+					dst := clientAddr
+					clientMu.RUnlock()
+					_, _ = localUDP.WriteToUDPAddrPort(pkt, dst)
 				}
 			}
-		}(pc)
+		})
 		return pc, nil
 	}
 
+	var prevTarget netip.AddrPort
+	var udpTarget *net.UDPAddr
 	buf := make([]byte, 65535)
 	for {
-		n, src, err := localUDP.ReadFromUDP(buf)
+		n, src, err := localUDP.ReadFromUDPAddrPort(buf)
 		if err != nil {
 			return
 		}
-		host, port, payload, err := decodeSOCKS5UDP(buf[:n])
+		if clientIP.IsValid() && src.Addr().Unmap() != clientIP {
+			continue
+		}
+		dest, payload, err := decodeSOCKS5UDP(buf[:n])
 		if err != nil {
+			continue
+		}
+		if dest.domain != "" {
+			resolveCtx, cancel := context.WithTimeout(relayCtx, 5*time.Second)
+			addrs, resolveErr := out.ResolveHost(resolveCtx, dest.domain)
+			cancel()
+			if resolveErr != nil || len(addrs) == 0 {
+				continue
+			}
+			dest.ip = addrs[0]
+		}
+		target := netip.AddrPortFrom(dest.ip.Unmap(), dest.port)
+		if !target.IsValid() {
 			continue
 		}
 
 		clientMu.Lock()
 		clientAddr = src
 		clientMu.Unlock()
-
-		var dstAddr netip.Addr
-		if parsed, err := netip.ParseAddr(host); err == nil {
-			dstAddr = parsed.Unmap()
-		} else {
-			resolveCtx, cancel := context.WithTimeout(relayCtx, 5*time.Second)
-			addrs, resolveErr := out.ResolveHost(resolveCtx, host)
-			cancel()
-			if resolveErr != nil || len(addrs) == 0 {
-				continue
-			}
-			dstAddr = addrs[0]
-		}
-
-		target := netip.AddrPortFrom(dstAddr, port)
 		pc, err := getUpstream(target)
 		if err != nil {
 			continue
 		}
-		_, _ = pc.WriteTo(payload, net.UDPAddrFromAddrPort(target))
+		if target != prevTarget {
+			udpTarget = net.UDPAddrFromAddrPort(target)
+			prevTarget = target
+		}
+		_, _ = pc.WriteTo(payload, udpTarget)
 	}
 }
 
@@ -498,90 +501,78 @@ func readSOCKS5Addr(r io.Reader, atyp byte) (string, uint16, error) {
 }
 
 func writeSOCKS5Reply(w io.Writer, rep byte, bound netip.AddrPort) error {
-	var resp []byte
-	if bound.IsValid() {
-		addr := bound.Addr().Unmap()
-		if addr.Is4() {
-			ip4 := addr.As4()
-			resp = make([]byte, 0, 10)
-			resp = append(resp, socksVersion5, rep, 0x00, socksAtypIPv4)
-			resp = append(resp, ip4[:]...)
-			resp = binary.BigEndian.AppendUint16(resp, bound.Port())
-		} else {
-			ip6 := addr.As16()
-			resp = make([]byte, 0, 22)
-			resp = append(resp, socksVersion5, rep, 0x00, socksAtypIPv6)
-			resp = append(resp, ip6[:]...)
-			resp = binary.BigEndian.AppendUint16(resp, bound.Port())
-		}
-	} else {
-		resp = []byte{socksVersion5, rep, 0x00, socksAtypIPv4, 0, 0, 0, 0, 0, 0}
+	if !bound.IsValid() {
+		bound = netip.AddrPortFrom(netip.IPv4Unspecified(), 0)
 	}
+	// The address and port have the same layout in both reply formats.
+	resp := prependSOCKS5UDP(bound, make([]byte, udpHeadroom))
+	resp[0], resp[1] = socksVersion5, rep
 	_, err := w.Write(resp)
 	return err
 }
 
-func decodeSOCKS5UDP(pkt []byte) (string, uint16, []byte, error) {
-	if len(pkt) < 4 {
-		return "", 0, nil, errors.New("short udp packet")
+type socks5UDPDestination struct {
+	ip     netip.Addr
+	domain string
+	port   uint16
+}
+
+func decodeSOCKS5UDP(pkt []byte) (socks5UDPDestination, []byte, error) {
+	var dest socks5UDPDestination
+	if len(pkt) < 4 || pkt[0] != 0 || pkt[1] != 0 {
+		return dest, nil, errors.New("invalid udp header")
 	}
-	if pkt[2] != 0x00 {
-		return "", 0, nil, errors.New("udp fragmentation not supported")
+	if pkt[2] != 0 {
+		return dest, nil, errors.New("udp fragmentation not supported")
 	}
-	atyp := pkt[3]
 	pos := 4
-	var host string
-	switch atyp {
-	case socksAtypIPv4:
-		if len(pkt) < pos+4+2 {
-			return "", 0, nil, errors.New("short ipv4 udp header")
+	switch pkt[3] {
+	case socksAtypIPv4, socksAtypIPv6:
+		size := 4
+		if pkt[3] == socksAtypIPv6 {
+			size = 16
 		}
-		host = netip.AddrFrom4([4]byte(pkt[pos : pos+4])).String()
-		pos += 4
-	case socksAtypIPv6:
-		if len(pkt) < pos+16+2 {
-			return "", 0, nil, errors.New("short ipv6 udp header")
+		if len(pkt) < pos+size+2 {
+			return dest, nil, errors.New("short udp address")
 		}
-		host = netip.AddrFrom16([16]byte(pkt[pos : pos+16])).String()
-		pos += 16
+		dest.ip, _ = netip.AddrFromSlice(pkt[pos : pos+size])
+		pos += size
 	case socksAtypDomain:
-		if len(pkt) < pos+1 {
-			return "", 0, nil, errors.New("short domain udp header")
+		if len(pkt) < pos+1 || pkt[pos] == 0 {
+			return dest, nil, errors.New("missing udp domain")
 		}
 		dlen := int(pkt[pos])
 		pos++
 		if len(pkt) < pos+dlen+2 {
-			return "", 0, nil, errors.New("short domain udp packet")
+			return dest, nil, errors.New("short domain udp packet")
 		}
-		host = string(pkt[pos : pos+dlen])
+		dest.domain = string(pkt[pos : pos+dlen])
 		pos += dlen
 	default:
-		return "", 0, nil, errors.New("unsupported udp atyp")
+		return dest, nil, errors.New("unsupported udp atyp")
 	}
-	port := binary.BigEndian.Uint16(pkt[pos : pos+2])
-	pos += 2
-	return host, port, pkt[pos:], nil
+	dest.port = binary.BigEndian.Uint16(pkt[pos : pos+2])
+	return dest, pkt[pos+2:], nil
 }
 
-func encodeSOCKS5UDP(src netip.AddrPort, payload []byte) []byte {
-	if !src.IsValid() {
+// Reserve room for the largest SOCKS5 reply (IPv6), then write the header
+// backwards from the payload boundary without copying the datagram.
+const udpHeadroom = 4 + 16 + 2
+
+func prependSOCKS5UDP(src netip.AddrPort, buf []byte) []byte {
+	if !src.IsValid() || len(buf) < udpHeadroom {
 		return nil
 	}
 	addr := src.Addr().Unmap()
-	var out []byte
+	out := buf[udpHeadroom-(4+addr.BitLen()/8+2):]
+	out[0], out[1], out[2] = 0, 0, 0
 	if addr.Is4() {
-		ip4 := addr.As4()
-		out = make([]byte, 0, 10+len(payload))
-		out = append(out, 0x00, 0x00, 0x00, socksAtypIPv4)
-		out = append(out, ip4[:]...)
+		out[3] = socksAtypIPv4
 	} else {
-		ip6 := addr.As16()
-		out = make([]byte, 0, 22+len(payload))
-		out = append(out, 0x00, 0x00, 0x00, socksAtypIPv6)
-		out = append(out, ip6[:]...)
+		out[3] = socksAtypIPv6
 	}
-	out = binary.BigEndian.AppendUint16(out, src.Port())
-	out = append(out, payload...)
+	copy(out[4:], addr.AsSlice())
+	binary.BigEndian.PutUint16(buf[udpHeadroom-2:], src.Port())
 	return out
 }
 
@@ -597,33 +588,91 @@ func socksErrorCode(err error) byte {
 
 // ── HTTP / HTTPS Proxy (RFC 9110 / RFC 9112) ─────────────────────────────────
 
-func (s *ProxyServer) serveHTTP(conn *bufferedConn, br *bufio.Reader) {
+func (s *ProxyServer) serveHTTP(conn *bufferedConn, input *io.LimitedReader) {
 	for {
-		_ = conn.SetReadDeadline(time.Now().Add(proxyHeaderTimeout))
-		req, err := http.ReadRequest(br)
-		_ = conn.SetReadDeadline(time.Time{})
+		_ = conn.SetDeadline(time.Now().Add(proxyHeaderTimeout))
+		// Count any pipelined header bytes already buffered by the last read.
+		input.N = int64(proxyMaxHeaderBytes - conn.r.Buffered())
+		req, err := http.ReadRequest(conn.r)
 		if err != nil {
+			if input.N == 0 {
+				_, _ = io.WriteString(conn, "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+			}
 			return
 		}
+		input.N = math.MaxInt64
 
+		// ReadRequest's Body.Close drains the entire body. Rejected requests
+		// close the client connection, so do not wait for an unsent upload.
 		if s.auth.enabled() && !s.checkHTTPProxyAuth(req) {
-			_ = req.Body.Close()
 			_, _ = io.WriteString(conn, "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"warp-proxies\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 			return
 		}
-
 		if req.Method == http.MethodConnect {
-			_ = req.Body.Close()
+			if req.Body != http.NoBody {
+				_, _ = io.WriteString(conn, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+				return
+			}
+			_ = conn.SetDeadline(time.Time{})
 			s.handleHTTPConnect(conn, req)
 			return
 		}
 
+		if req.Body != http.NoBody {
+			if strings.EqualFold(req.Header.Get("Expect"), "100-continue") {
+				if _, err := io.WriteString(conn, "HTTP/1.1 100 Continue\r\n\r\n"); err != nil {
+					return
+				}
+				req.Header.Del("Expect")
+			}
+			req.Body = &proxyRequestBody{ReadCloser: req.Body, conn: conn}
+		}
+		_ = conn.SetDeadline(time.Time{})
 		keepAlive := s.handleHTTPForward(conn, req)
-		_ = req.Body.Close()
-		if !keepAlive {
+		if err := req.Body.Close(); err != nil || !keepAlive {
 			return
 		}
 	}
+}
+
+// A transport may close a request body asynchronously, even while a read is
+// blocked. Interrupt that read before draining, and finish Close before reusing
+// the buffered reader for another request.
+type proxyRequestBody struct {
+	io.ReadCloser
+	conn   net.Conn
+	mu     sync.Mutex
+	closed bool
+	err    error
+}
+
+func (b *proxyRequestBody) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return 0, net.ErrClosed
+	}
+	_ = b.conn.SetReadDeadline(time.Now().Add(proxyBodyIdleTimeout))
+	b.mu.Unlock()
+	return b.ReadCloser.Read(p)
+}
+
+func (b *proxyRequestBody) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.closed {
+		b.closed = true
+		_ = b.conn.SetReadDeadline(time.Now())
+		b.err = b.ReadCloser.Close()
+	}
+	return b.err
+}
+
+type proxyResponseWriter struct{ net.Conn }
+
+func (w proxyResponseWriter) Write(p []byte) (int, error) {
+	_ = w.SetWriteDeadline(time.Now().Add(proxyBodyIdleTimeout))
+	return w.Conn.Write(p)
 }
 
 func (s *ProxyServer) checkHTTPProxyAuth(req *http.Request) bool {
@@ -667,6 +716,10 @@ func (s *ProxyServer) handleHTTPConnect(conn *bufferedConn, req *http.Request) {
 		return
 	}
 	defer upstream.Close()
+	if !s.trackConn(upstream) {
+		return
+	}
+	defer s.untrackConn(upstream)
 
 	if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return
@@ -676,13 +729,14 @@ func (s *ProxyServer) handleHTTPConnect(conn *bufferedConn, req *http.Request) {
 }
 
 func (s *ProxyServer) handleHTTPForward(conn net.Conn, req *http.Request) bool {
+	conn = proxyResponseWriter{conn}
 	out, err := s.balancer.Pick()
 	if err != nil {
 		_, _ = io.WriteString(conn, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 		return false
 	}
 
-	outReq := req.Clone(s.ctx)
+	outReq := req.WithContext(s.ctx)
 	outReq.RequestURI = ""
 	if outReq.URL.Scheme == "" {
 		outReq.URL.Scheme = "http"
@@ -691,7 +745,6 @@ func (s *ProxyServer) handleHTTPForward(conn net.Conn, req *http.Request) bool {
 		outReq.URL.Host = outReq.Host
 	}
 	stripHopByHopHeaders(outReq.Header)
-	outReq.Header.Del("Proxy-Authorization")
 
 	resp, err := out.HTTPTransport().RoundTrip(outReq)
 	if err != nil {
@@ -764,24 +817,27 @@ func tryCloseWrite(c net.Conn) bool {
 	return false
 }
 
+var relayBuffers = sync.Pool{New: func() any { return new([32 << 10]byte) }}
+
+func copyHalf(dst, src net.Conn) {
+	buf := relayBuffers.Get().(*[32 << 10]byte)
+	_, err := io.CopyBuffer(dst, src, buf[:])
+	relayBuffers.Put(buf)
+	if err != nil {
+		// A failed write can leave the reverse pump blocked on either end.
+		_ = src.Close()
+		_ = dst.Close()
+		return
+	}
+	if !tryCloseWrite(dst) {
+		_ = dst.Close()
+	}
+}
+
 func relay(a, b net.Conn) {
 	var wg sync.WaitGroup
-	wg.Add(2)
-
-	copyHalf := func(dst, src net.Conn) {
-		defer wg.Done()
-		_, err := io.Copy(dst, src)
-		if err != nil {
-			_ = dst.Close()
-			return
-		}
-		if !tryCloseWrite(dst) {
-			_ = dst.Close()
-		}
-	}
-
-	go copyHalf(b, a)
-	go copyHalf(a, b)
+	wg.Go(func() { copyHalf(b, a) })
+	copyHalf(a, b)
 	wg.Wait()
 }
 

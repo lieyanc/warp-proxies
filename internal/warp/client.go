@@ -2,12 +2,14 @@ package warp
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -15,7 +17,8 @@ import (
 )
 
 const (
-	apiBaseURL = "https://api.cloudflareclient.com"
+	apiBaseURL          = "https://api.cloudflareclient.com"
+	maxAPIResponseBytes = 1 << 20
 
 	DefaultMASQUEEndpoint   = "162.159.198.1"
 	DefaultMASQUEPort       = 443
@@ -51,6 +54,9 @@ func NewClient() *Client {
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
 			Transport: &http.Transport{
+				IdleConnTimeout:       60 * time.Second,
+				TLSHandshakeTimeout:   10 * time.Second,
+				ResponseHeaderTimeout: 20 * time.Second,
 				TLSClientConfig: &tls.Config{
 					MinVersion: tls.VersionTLS12,
 				},
@@ -59,7 +65,11 @@ func NewClient() *Client {
 	}
 }
 
-func (c *Client) doAPI(method, suffix string, token string, payload any) ([]byte, int, error) {
+func (c *Client) CloseIdleConnections() {
+	c.httpClient.CloseIdleConnections()
+}
+
+func (c *Client) doAPI(ctx context.Context, method, suffix string, token string, payload any) ([]byte, int, error) {
 	var bodyBytes []byte
 	if payload != nil {
 		var err error
@@ -69,18 +79,17 @@ func (c *Client) doAPI(method, suffix string, token string, payload any) ([]byte
 		}
 	}
 
-	var lastBody []byte
-	var lastStatus int
-	var lastErr error
-
-	for _, prof := range apiProfiles {
+	for i, prof := range apiProfiles {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
 		var bodyReader io.Reader
 		if bodyBytes != nil {
 			bodyReader = bytes.NewReader(bodyBytes)
 		}
 
 		url := fmt.Sprintf("%s/%s/%s", apiBaseURL, prof.version, strings.TrimPrefix(suffix, "/"))
-		req, err := http.NewRequest(method, url, bodyReader)
+		req, err := http.NewRequestWithContext(ctx, method, url, bodyReader)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -96,38 +105,31 @@ func (c *Client) doAPI(method, suffix string, token string, payload any) ([]byte
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
-			lastErr = err
-			continue
+			// The server may have committed a POST or PATCH even if the reply
+			// was lost. Only fall back on an explicit retired API version.
+			return nil, 0, err
 		}
-		respBody, readErr := io.ReadAll(resp.Body)
-		resp.Body.Close()
+		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes+1))
+		_ = resp.Body.Close()
 		if readErr != nil {
-			lastErr = fmt.Errorf("read response: %w", readErr)
-			continue
+			return nil, 0, fmt.Errorf("read response: %w", readErr)
 		}
-
-		lastBody = respBody
-		lastStatus = resp.StatusCode
-		lastErr = nil
-
-		// Retry next API version only if this endpoint version was retired.
-		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
+		if len(respBody) > maxAPIResponseBytes {
+			return nil, 0, fmt.Errorf("WARP API response exceeds %d bytes", maxAPIResponseBytes)
+		}
+		if i+1 < len(apiProfiles) && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone) {
 			continue
 		}
 		return respBody, resp.StatusCode, nil
 	}
-
-	if lastErr != nil {
-		return nil, 0, lastErr
-	}
-	return lastBody, lastStatus, nil
+	return nil, 0, fmt.Errorf("no WARP API profiles configured")
 }
 
 // Register creates a new MASQUE WARP account.
-func (c *Client) Register(name, protocol, endpoint string, endpointPort uint16, sni string) (*store.Account, error) {
+func (c *Client) Register(ctx context.Context, name, protocol, endpoint string, endpointPort uint16, sni string) (*store.Account, error) {
 	switch strings.ToLower(strings.TrimSpace(protocol)) {
 	case "", store.ProtocolMASQUE:
-		return c.RegisterMASQUE(name, endpoint, endpointPort, sni)
+		return c.RegisterMASQUE(ctx, name, endpoint, endpointPort, sni)
 	default:
 		return nil, fmt.Errorf("unsupported protocol %q (only 'masque' is supported)", protocol)
 	}
@@ -135,7 +137,7 @@ func (c *Client) Register(name, protocol, endpoint string, endpointPort uint16, 
 
 // RegisterMASQUE registers a new Cloudflare WARP device and enrolls an ECDSA P-256 key
 // for MASQUE (HTTP/3 / HTTP/2 CONNECT-IP) tunneling.
-func (c *Client) RegisterMASQUE(name, endpoint string, endpointPort uint16, sni string) (*store.Account, error) {
+func (c *Client) RegisterMASQUE(ctx context.Context, name, endpoint string, endpointPort uint16, sni string) (*store.Account, error) {
 	// Step 1: initial device registration (mimics official Android WARP client).
 	dummyWG, err := GenerateKeyPair()
 	if err != nil {
@@ -159,7 +161,7 @@ func (c *Client) RegisterMASQUE(name, endpoint string, endpointPort uint16, sni 
 		Locale:    "en_US",
 	}
 
-	respBody, status, err := c.doAPI(http.MethodPost, "reg", "", regReq)
+	respBody, status, err := c.doAPI(ctx, http.MethodPost, "reg", "", regReq)
 	if err != nil {
 		return nil, fmt.Errorf("register request: %w", err)
 	}
@@ -180,13 +182,15 @@ func (c *Client) RegisterMASQUE(name, endpoint string, endpointPort uint16, sni 
 		ID:        regResp.ID,
 		Name:      name,
 		Token:     regResp.Token,
+		IPv4:      ensureCIDR(regResp.Config.Interface.Addresses.V4, "/32"),
+		IPv6:      ensureCIDR(regResp.Config.Interface.Addresses.V6, "/128"),
 		Enabled:   true,
 		CreatedAt: time.Now().UTC(),
 	}
-	enrolled, err := c.EnrollMASQUE(baseAccount, endpoint, endpointPort, sni)
+	enrolled, err := c.EnrollMASQUE(ctx, baseAccount, endpoint, endpointPort, sni)
 	if err != nil {
 		// Best-effort cleanup of half-registered device on enrollment error.
-		_ = c.Delete(regResp.ID, regResp.Token)
+		c.discardRegistration(ctx, regResp.ID, regResp.Token)
 		return nil, err
 	}
 	return enrolled, nil
@@ -194,7 +198,7 @@ func (c *Client) RegisterMASQUE(name, endpoint string, endpointPort uint16, sni 
 
 // EnrollMASQUE generates a fresh ECDSA P-256 key pair and switches an existing WARP
 // device (identified by acc.ID and acc.Token) to MASQUE mode.
-func (c *Client) EnrollMASQUE(acc store.Account, endpoint string, endpointPort uint16, sni string) (*store.Account, error) {
+func (c *Client) EnrollMASQUE(ctx context.Context, acc store.Account, endpoint string, endpointPort uint16, sni string) (*store.Account, error) {
 	if acc.ID == "" || acc.Token == "" {
 		return nil, fmt.Errorf("account missing id or token required for MASQUE enrollment")
 	}
@@ -211,7 +215,7 @@ func (c *Client) EnrollMASQUE(acc store.Account, endpoint string, endpointPort u
 		Name:    acc.Name,
 	}
 
-	respBody, status, err := c.doAPI(http.MethodPatch, "reg/"+acc.ID, acc.Token, patchReq)
+	respBody, status, err := c.doAPI(ctx, http.MethodPatch, "reg/"+acc.ID, acc.Token, patchReq)
 	if err != nil {
 		return nil, fmt.Errorf("enroll MASQUE key request: %w", err)
 	}
@@ -261,6 +265,9 @@ func (c *Client) EnrollMASQUE(acc store.Account, endpoint string, endpointPort u
 	if ipv6 == "" {
 		ipv6 = acc.IPv6
 	}
+	if addr, err := netip.ParsePrefix(ipv4); err != nil || !addr.Addr().Is4() {
+		return nil, fmt.Errorf("enroll response missing a valid IPv4 address")
+	}
 
 	result := acc
 	result.Protocol = store.ProtocolMASQUE
@@ -280,25 +287,15 @@ func (c *Client) EnrollMASQUE(acc store.Account, endpoint string, endpointPort u
 	return &result, nil
 }
 
-// RegisterGoolPair registers two MASQUE WARP accounts as a gool (MASQUE-in-MASQUE) pair.
-// The outer account acts as the underlying tunnel; the inner account routes through it.
-// Caller is responsible for persisting both returned accounts.
-func (c *Client) RegisterGoolPair(name, protocol, endpoint string, port uint16, sni string) (outer, inner *store.Account, err error) {
-	outer, err = c.Register(name+"-outer", protocol, endpoint, port, sni)
-	if err != nil {
-		return nil, nil, fmt.Errorf("register outer: %w", err)
-	}
-	inner, err = c.Register(name, protocol, endpoint, port, sni)
-	if err != nil {
-		_ = c.Delete(outer.ID, outer.Token)
-		return nil, nil, fmt.Errorf("register inner: %w", err)
-	}
-	inner.GoolOuterID = outer.ID
-	return outer, inner, nil
+// Give cleanup its own short deadline if the caller canceled mid-registration.
+func (c *Client) discardRegistration(ctx context.Context, id, token string) {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_ = c.Delete(cleanup, id, token)
 }
 
-func (c *Client) Delete(id, token string) error {
-	respBody, status, err := c.doAPI(http.MethodDelete, "reg/"+id, token, nil)
+func (c *Client) Delete(ctx context.Context, id, token string) error {
+	respBody, status, err := c.doAPI(ctx, http.MethodDelete, "reg/"+id, token, nil)
 	if err != nil {
 		return fmt.Errorf("delete request: %w", err)
 	}

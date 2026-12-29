@@ -9,6 +9,8 @@ import (
 	"time"
 )
 
+const maxAPIRequestBytes = 1 << 20
+
 type Server struct {
 	handler  *Handler
 	addr     string
@@ -26,6 +28,8 @@ func NewServer(addr string, authFunc func() (string, string), handler *Handler) 
 		Addr:              addr,
 		Handler:           s.routes(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return handler.lifetime },
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    64 << 10,
 	}
@@ -55,7 +59,6 @@ func (s *Server) routes() http.Handler {
 	apiMux.HandleFunc("GET /api/accounts", s.handler.GetAccounts)
 	apiMux.HandleFunc("POST /api/accounts", s.handler.CreateAccount)
 	apiMux.HandleFunc("POST /api/accounts/batch", s.handler.BatchCreateAccounts)
-	apiMux.HandleFunc("POST /api/accounts/gool", s.handler.CreateGoolPair)
 	apiMux.HandleFunc("DELETE /api/accounts/{id}", s.handler.DeleteAccount)
 	apiMux.HandleFunc("PATCH /api/accounts/{id}", s.handler.UpdateAccount)
 	apiMux.HandleFunc("POST /api/accounts/{id}/enroll", s.handler.EnrollAccountMASQUE)
@@ -71,7 +74,14 @@ func (s *Server) routes() http.Handler {
 	apiMux.HandleFunc("POST /api/update/dismiss", s.handler.DismissUpdate)
 	apiMux.HandleFunc("GET /api/logs", s.handler.StreamLogs)
 
-	mux.Handle("/api/", s.basicAuth(apiMux))
+	mux.Handle("/api/", s.basicAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength > maxAPIRequestBytes {
+			writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxAPIRequestBytes)
+		apiMux.ServeHTTP(w, r)
+	})))
 
 	// Embedded SPA static files
 	mux.Handle("/", spaHandler())
@@ -90,8 +100,12 @@ func (s *Server) Serve(ln net.Listener) error {
 }
 
 func (s *Server) Shutdown(ctx context.Context) error {
-	s.handler.stopStreams()
-	return s.httpSrv.Shutdown(ctx)
+	s.handler.cancel()
+	if err := s.httpSrv.Shutdown(ctx); err != nil {
+		_ = s.httpSrv.Close()
+		return err
+	}
+	return nil
 }
 
 func (s *Server) credentials() (string, string) {

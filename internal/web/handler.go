@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -20,39 +22,42 @@ import (
 )
 
 type warpAPI interface {
-	Register(name, protocol, endpoint string, port uint16, sni string) (*store.Account, error)
-	RegisterGoolPair(name, protocol, endpoint string, port uint16, sni string) (*store.Account, *store.Account, error)
-	EnrollMASQUE(store.Account, string, uint16, string) (*store.Account, error)
-	Delete(id, token string) error
+	Register(ctx context.Context, name, protocol, endpoint string, port uint16, sni string) (*store.Account, error)
+	EnrollMASQUE(context.Context, store.Account, string, uint16, string) (*store.Account, error)
+	Delete(ctx context.Context, id, token string) error
 }
 
 type Handler struct {
-	store       *store.Store
-	engine      *engine.Engine
-	warpClient  warpAPI
-	updater     *updater.Updater
-	logs        *LogBuffer
-	activeJobs  atomic.Int32
-	streams     context.Context
-	stopStreams context.CancelFunc
+	store      *store.Store
+	engine     *engine.Engine
+	warpClient warpAPI
+	updater    *updater.Updater
+	logs       *LogBuffer
+	activeJobs atomic.Int32
+	restarting atomic.Bool
+	editMu     sync.Mutex
+	editing    map[string]bool
+	lifetime   context.Context
+	cancel     context.CancelFunc
 }
 
 func NewHandler(s *store.Store, e *engine.Engine, w warpAPI, u *updater.Updater, logs *LogBuffer) *Handler {
-	streams, stopStreams := context.WithCancel(context.Background())
+	lifetime, cancel := context.WithCancel(context.Background())
 	return &Handler{
-		streams:     streams,
-		stopStreams: stopStreams,
-		store:       s,
-		engine:      e,
-		warpClient:  w,
-		updater:     u,
-		logs:        logs,
+		lifetime:   lifetime,
+		editing:    make(map[string]bool),
+		cancel:     cancel,
+		store:      s,
+		engine:     e,
+		warpClient: w,
+		updater:    u,
+		logs:       logs,
 	}
 }
 
-// IsBusy reports whether an account registration or enrollment task is in flight.
+// IsBusy reports whether an account job or engine restart is in flight.
 func (h *Handler) IsBusy() bool {
-	return h.activeJobs.Load() > 0
+	return h.activeJobs.Load() > 0 || h.restarting.Load()
 }
 
 type safeAccount struct {
@@ -68,7 +73,6 @@ type safeAccount struct {
 	IPv6          string    `json:"ipv6"`
 	Enabled       bool      `json:"enabled"`
 	CreatedAt     time.Time `json:"created_at"`
-	GoolOuterID   string    `json:"gool_outer_id,omitempty"`
 }
 
 func toSafeAccount(a store.Account) safeAccount {
@@ -85,7 +89,6 @@ func toSafeAccount(a store.Account) safeAccount {
 		IPv6:          a.IPv6,
 		Enabled:       a.Enabled,
 		CreatedAt:     a.CreatedAt,
-		GoolOuterID:   a.GoolOuterID,
 	}
 }
 
@@ -163,6 +166,7 @@ type settingsUpdateRequest struct {
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(15 * time.Second))
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
@@ -172,37 +176,90 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
+// Consume exactly one JSON value before making changes. Reading through EOF
+// also enforces MaxBytesReader on chunked requests with trailing whitespace.
+func decodeRequest(w http.ResponseWriter, r *http.Request, dest any, optional bool) bool {
+	dec := json.NewDecoder(r.Body)
+	err := dec.Decode(dest)
+	if err == nil {
+		err = dec.Decode(&struct{}{})
+		if err == io.EOF {
+			return true
+		}
+	} else if optional && err == io.EOF {
+		return true
+	}
+	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+		writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+	} else {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+	}
+	return false
+}
+
 func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
+type statusResponse struct {
+	Running                  bool   `json:"running"`
+	PendingRestart           bool   `json:"pending_restart"`
+	ActiveMode               string `json:"active_mode"`
+	ActiveTunnels            int    `json:"active_tunnels"`
+	SocksAddr                string `json:"socks_addr"`
+	HTTPAddr                 string `json:"http_addr"`
+	Mode                     string `json:"mode"`
+	FixedAccountID           string `json:"fixed_account_id"`
+	LogLevel                 string `json:"log_level"`
+	AccountCount             int    `json:"account_count"`
+	TotalAccounts            int    `json:"total_accounts"`
+	AccountsRevision         string `json:"accounts_revision"`
+	MasqueEnabled            int    `json:"masque_enabled"`
+	LegacyWGCount            int    `json:"legacy_wg_count"`
+	Current                  string `json:"current"`
+	ProxyHost                string `json:"proxy_host"`
+	SocksPort                uint16 `json:"socks_port"`
+	HTTPPort                 uint16 `json:"http_port"`
+	WebAddr                  string `json:"web_addr"`
+	Version                  string `json:"version"`
+	Commit                   string `json:"commit"`
+	ClashAPIPort             uint16 `json:"clash_api_port"`
+	UpgradeBlocked           string `json:"upgrade_blocked,omitempty"`
+	AccountMigrationRequired *bool  `json:"account_migration_required,omitempty"`
+}
+
 func (h *Handler) GetStatus(w http.ResponseWriter, r *http.Request) {
-	accounts := h.store.AccountSummary()
-	settings := h.store.GetSettings()
+	accounts, settings := h.store.Status()
+	active := h.engine.Status(accounts.Revision, settings)
 
-	status := map[string]any{
-		"running":          h.engine.IsRunning(),
-		"mode":             settings.RotationMode,
-		"fixed_account_id": settings.FixedAccountID,
-		"log_level":        store.NormalizeLogLevel(settings.LogLevel),
-		"account_count":    accounts.Enabled,
-		"total_accounts":   accounts.Total,
-		"masque_enabled":   accounts.MASQUE,
-		"legacy_wg_count":  accounts.LegacyWG,
-		"current":          h.engine.CurrentOutbound(),
-		"proxy_host":       settings.ProxyHost,
-		"socks_port":       settings.SocksPort,
-		"http_port":        settings.HTTPPort,
-		"web_addr":         settings.WebAddr,
-		"version":          version.Version,
-		"commit":           version.Commit,
+	status := statusResponse{
+		Running:          active.Running,
+		PendingRestart:   active.PendingRestart,
+		ActiveMode:       active.Mode,
+		ActiveTunnels:    active.Selectable,
+		SocksAddr:        active.SocksAddr,
+		HTTPAddr:         active.HTTPAddr,
+		Mode:             settings.RotationMode,
+		FixedAccountID:   settings.FixedAccountID,
+		LogLevel:         store.NormalizeLogLevel(settings.LogLevel),
+		AccountCount:     accounts.Enabled,
+		TotalAccounts:    accounts.Total,
+		AccountsRevision: accounts.Revision,
+		MasqueEnabled:    accounts.MASQUE,
+		LegacyWGCount:    accounts.LegacyWG,
+		Current:          active.Current,
+		ProxyHost:        settings.ProxyHost,
+		SocksPort:        settings.SocksPort,
+		HTTPPort:         settings.HTTPPort,
+		WebAddr:          settings.WebAddr,
+		Version:          version.Version,
+		Commit:           version.Commit,
+		ClashAPIPort:     settings.ClashAPIPort,
 	}
-
 	if err := accounts.CheckUpgrade(settings.ClashAPIPort); err != nil {
-		status["upgrade_blocked"] = err.Error()
-		status["account_migration_required"] = accounts.MigrationError != nil
+		status.UpgradeBlocked = err.Error()
+		status.AccountMigrationRequired = new(accounts.MigrationError != nil)
 	}
-	status["clash_api_port"] = settings.ClashAPIPort
 	writeJSON(w, http.StatusOK, status)
 }
 
@@ -215,6 +272,14 @@ func (h *Handler) GetAccounts(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, safe)
 }
 
+func (h *Handler) discardRegistration(account store.Account) {
+	ctx, cancel := context.WithTimeout(h.lifetime, 5*time.Second)
+	defer cancel()
+	if err := h.warpClient.Delete(ctx, account.ID, account.Token); err != nil {
+		slog.Warn("failed to clean up unsaved account", "id", account.ID, "err", err)
+	}
+}
+
 func (h *Handler) CreateAccount(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Name         string `json:"name"`
@@ -223,19 +288,18 @@ func (h *Handler) CreateAccount(w http.ResponseWriter, r *http.Request) {
 		EndpointPort uint16 `json:"endpoint_port"`
 		SNI          string `json:"sni"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	if !decodeRequest(w, r, &req, false) {
 		return
 	}
 
 	if req.Name == "" {
-		req.Name = fmt.Sprintf("warp-%d", len(h.store.GetAccounts())+1)
+		req.Name = fmt.Sprintf("warp-%d", h.store.AccountSummary().Total+1)
 	}
 
 	h.activeJobs.Add(1)
 	defer h.activeJobs.Add(-1)
 
-	account, err := h.warpClient.Register(req.Name, req.Protocol, req.Endpoint, req.EndpointPort, req.SNI)
+	account, err := h.warpClient.Register(r.Context(), req.Name, req.Protocol, req.Endpoint, req.EndpointPort, req.SNI)
 	if err != nil {
 		slog.Error("register WARP account", "protocol", req.Protocol, "err", err)
 		writeError(w, http.StatusInternalServerError, "registration failed: "+err.Error())
@@ -243,6 +307,7 @@ func (h *Handler) CreateAccount(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.store.AddAccount(*account); err != nil {
+		h.discardRegistration(*account)
 		writeError(w, http.StatusInternalServerError, "save account: "+err.Error())
 		return
 	}
@@ -264,8 +329,7 @@ func (h *Handler) BatchCreateAccounts(w http.ResponseWriter, r *http.Request) {
 		EndpointPort uint16 `json:"endpoint_port"`
 		SNI          string `json:"sni"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	if !decodeRequest(w, r, &req, false) {
 		return
 	}
 	if req.Count <= 0 || req.Count > 20 {
@@ -276,12 +340,15 @@ func (h *Handler) BatchCreateAccounts(w http.ResponseWriter, r *http.Request) {
 	h.activeJobs.Add(1)
 	defer h.activeJobs.Add(-1)
 
-	existing := len(h.store.GetAccounts())
-	var results []map[string]string
+	existing := h.store.AccountSummary().Total
+	results := make([]map[string]string, 0, req.Count)
 
 	for i := 0; i < req.Count; i++ {
+		if r.Context().Err() != nil {
+			return
+		}
 		name := fmt.Sprintf("warp-%d", existing+i+1)
-		account, err := h.warpClient.Register(name, req.Protocol, req.Endpoint, req.EndpointPort, req.SNI)
+		account, err := h.warpClient.Register(r.Context(), name, req.Protocol, req.Endpoint, req.EndpointPort, req.SNI)
 		if err != nil {
 			slog.Error("batch register failed", "index", i, "err", err)
 			results = append(results, map[string]string{
@@ -292,6 +359,7 @@ func (h *Handler) BatchCreateAccounts(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if err := h.store.AddAccount(*account); err != nil {
+			h.discardRegistration(*account)
 			results = append(results, map[string]string{
 				"name":  name,
 				"error": "save: " + err.Error(),
@@ -308,57 +376,42 @@ func (h *Handler) BatchCreateAccounts(w http.ResponseWriter, r *http.Request) {
 		slog.Info("batch registered WARP account", "name", account.Name, "protocol", account.EffectiveProtocol(), "id", account.ID)
 
 		if i < req.Count-1 {
-			time.Sleep(2 * time.Second)
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(2 * time.Second):
+			}
 		}
 	}
 
 	writeJSON(w, http.StatusCreated, results)
 }
 
-func (h *Handler) CreateGoolPair(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Name         string `json:"name"`
-		Protocol     string `json:"protocol"`
-		Endpoint     string `json:"endpoint"`
-		EndpointPort uint16 `json:"endpoint_port"`
-		SNI          string `json:"sni"`
+// Serialize edits, deletions and remote key rotation for the same account.
+// Unrelated accounts remain independently editable.
+func (h *Handler) beginAccountEdit(w http.ResponseWriter, id string) (store.Account, func()) {
+	h.editMu.Lock()
+	a, found := h.store.GetAccountByID(id)
+	if !found {
+		h.editMu.Unlock()
+		writeError(w, http.StatusNotFound, "account not found")
+		return store.Account{}, nil
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
-		return
+	if h.editing[id] {
+		h.editMu.Unlock()
+		writeError(w, http.StatusConflict, "account is already being modified")
+		return store.Account{}, nil
 	}
-	if req.Name == "" {
-		writeError(w, http.StatusBadRequest, "name is required")
-		return
+	h.editing[id] = true
+	h.editMu.Unlock()
+	return a, func() {
+		h.editMu.Lock()
+		delete(h.editing, id)
+		h.editMu.Unlock()
 	}
-
-	h.activeJobs.Add(1)
-	defer h.activeJobs.Add(-1)
-
-	outer, inner, err := h.warpClient.RegisterGoolPair(req.Name, req.Protocol, req.Endpoint, req.EndpointPort, req.SNI)
-	if err != nil {
-		slog.Error("register gool pair", "err", err)
-		writeError(w, http.StatusInternalServerError, "registration failed: "+err.Error())
-		return
-	}
-
-	if err := h.store.AddAccount(*outer, *inner); err != nil {
-		_ = h.warpClient.Delete(inner.ID, inner.Token)
-		_ = h.warpClient.Delete(outer.ID, outer.Token)
-		writeError(w, http.StatusInternalServerError, "save Gool pair: "+err.Error())
-		return
-	}
-
-	slog.Info("registered gool pair", "name", req.Name, "protocol", inner.EffectiveProtocol(), "outer_id", outer.ID, "inner_id", inner.ID)
-
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"outer": toSafeAccount(*outer),
-		"inner": toSafeAccount(*inner),
-	})
 }
 
-// EnrollAccountMASQUE upgrades an existing WARP account (and its paired gool outer, if any)
-// to MASQUE mode by enrolling a freshly generated ECDSA P-256 key with Cloudflare.
+// EnrollAccountMASQUE upgrades one legacy WARP account.
 func (h *Handler) EnrollAccountMASQUE(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if id == "" {
@@ -371,54 +424,40 @@ func (h *Handler) EnrollAccountMASQUE(w http.ResponseWriter, r *http.Request) {
 		EndpointPort uint16 `json:"endpoint_port"`
 		SNI          string `json:"sni"`
 	}
-	if r.Body != nil {
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-			writeError(w, http.StatusBadRequest, "invalid request body")
-			return
-		}
-	}
-
-	acc, found := h.store.GetAccountByID(id)
-	if !found {
-		writeError(w, http.StatusNotFound, "account not found")
+	if !decodeRequest(w, r, &req, true) {
 		return
 	}
+
+	acc, release := h.beginAccountEdit(w, id)
+	if release == nil {
+		return
+	}
+	defer release()
 
 	h.activeJobs.Add(1)
 	defer h.activeJobs.Add(-1)
 
-	// A retry after a partial migration must not rotate the successful node's key again.
-	enroll := func(a store.Account) (store.Account, error) {
-		if a.EffectiveProtocol() == store.ProtocolMASQUE {
-			return a, nil
+	// A retry must not rotate an already enrolled device's key again.
+	updated := &acc
+	if acc.EffectiveProtocol() != store.ProtocolMASQUE {
+		if r.Context().Err() != nil {
+			return
 		}
-		updated, err := h.warpClient.EnrollMASQUE(a, req.Endpoint, req.EndpointPort, req.SNI)
+		// Finish saving a started key rotation even if the browser disconnects.
+		var err error
+		updated, err = h.warpClient.EnrollMASQUE(h.lifetime, acc, req.Endpoint, req.EndpointPort, req.SNI)
 		if err != nil {
-			return a, err
+			writeError(w, http.StatusBadGateway, "MASQUE enrollment failed. Retry this account: "+err.Error())
+			return
 		}
-		err = h.store.UpdateAccount(a.ID, func(current *store.Account) {
+		if err := h.store.UpdateAccount(id, func(current *store.Account) {
 			updated.Enabled = current.Enabled
 			updated.Name = current.Name
 			*current = *updated
-		})
-		return *updated, err
-	}
-
-	if acc.GoolOuterID != "" {
-		outer, ok := h.store.GetAccountByID(acc.GoolOuterID)
-		if !ok {
-			writeError(w, http.StatusConflict, "Gool outer account is missing. Disable or recreate the pair.")
+		}); err != nil {
+			writeError(w, http.StatusInternalServerError, "save MASQUE account: "+err.Error())
 			return
 		}
-		if _, err := enroll(outer); err != nil {
-			writeError(w, http.StatusBadGateway, "Gool outer enrollment failed. Retry the pair: "+err.Error())
-			return
-		}
-	}
-	updated, err := enroll(acc)
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "MASQUE enrollment failed. Retry this account: "+err.Error())
-		return
 	}
 
 	slog.Info("enrolled WARP account to MASQUE", "name", updated.Name, "id", updated.ID, "endpoint", updated.Endpoint, "port", updated.EndpointPort)
@@ -439,23 +478,12 @@ func (h *Handler) DeleteAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Prevent direct deletion of an outer account while its inner account exists.
-	allAccounts := h.store.GetAccounts()
-	for _, a := range allAccounts {
-		if a.GoolOuterID == id {
-			writeError(w, http.StatusBadRequest,
-				fmt.Sprintf("cannot delete outer account while inner account '%s' exists; delete the inner account first", a.Name))
-			return
-		}
+	_, release := h.beginAccountEdit(w, id)
+	if release == nil {
+		return
 	}
+	defer release()
 
-	// Save the paired device for remote cleanup before the atomic local removal.
-	inner, _ := h.store.GetAccountByID(id)
-	var outerAcc store.Account
-	var outerFound bool
-	if inner.GoolOuterID != "" {
-		outerAcc, outerFound = h.store.GetAccountByID(inner.GoolOuterID)
-	}
 	account, found, err := h.store.RemoveAccount(id)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "remove account: "+err.Error())
@@ -468,13 +496,8 @@ func (h *Handler) DeleteAccount(w http.ResponseWriter, r *http.Request) {
 
 	// Try to delete from CF (best effort).
 	go func() {
-		if err := h.warpClient.Delete(account.ID, account.Token); err != nil {
+		if err := h.warpClient.Delete(h.lifetime, account.ID, account.Token); err != nil {
 			slog.Warn("failed to delete account from CF", "id", account.ID, "err", err)
-		}
-		if outerFound {
-			if err := h.warpClient.Delete(outerAcc.ID, outerAcc.Token); err != nil {
-				slog.Warn("failed to delete outer account from CF", "id", outerAcc.ID, "err", err)
-			}
 		}
 	}()
 
@@ -496,11 +519,15 @@ func (h *Handler) UpdateAccount(w http.ResponseWriter, r *http.Request) {
 		EndpointPort *uint16 `json:"endpoint_port"`
 		SNI          *string `json:"sni"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	if !decodeRequest(w, r, &req, false) {
 		return
 	}
 
+	_, release := h.beginAccountEdit(w, id)
+	if release == nil {
+		return
+	}
+	defer release()
 	err := h.store.UpdateAccount(id, func(a *store.Account) {
 		if req.Name != nil {
 			a.Name = strings.TrimSpace(*req.Name)
@@ -536,14 +563,32 @@ func (h *Handler) GetSettings(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	var req settingsUpdateRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	if !decodeRequest(w, r, &req, false) {
 		return
 	}
 
-	settings := h.store.GetSettings()
-	previousUpdate := settings.Update
+	var previousUpdate store.UpdateSettings
+	var validationErr error
+	settings, err := h.store.UpdateSettings(func(current *store.Settings) error {
+		previousUpdate = current.Update
+		validationErr = req.apply(current)
+		return validationErr
+	})
+	if validationErr != nil {
+		writeError(w, http.StatusBadRequest, validationErr.Error())
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "save settings: "+err.Error())
+		return
+	}
+	if h.updater != nil && previousUpdate != settings.Update {
+		h.updater.PolicyChanged(previousUpdate)
+	}
+	writeJSON(w, http.StatusOK, toSettingsResponse(settings))
+}
 
+func (req settingsUpdateRequest) apply(settings *store.Settings) error {
 	if req.ProxyHost != nil {
 		settings.ProxyHost = strings.TrimSpace(*req.ProxyHost)
 	}
@@ -552,6 +597,9 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.HTTPPort != nil {
 		settings.HTTPPort = *req.HTTPPort
+	}
+	if (req.SocksPort != nil || req.HTTPPort != nil) && settings.SocksPort != 0 && settings.SocksPort == settings.HTTPPort {
+		return errors.New("choose different ports for the SOCKS5 and HTTP listeners")
 	}
 	if req.ProxyUser != nil {
 		settings.ProxyUser = strings.TrimSpace(*req.ProxyUser)
@@ -573,8 +621,7 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		settings.WebPass = *req.WebPass
 	}
 	if settings.WebUser != "" && settings.WebPass == "" {
-		writeError(w, http.StatusBadRequest, "set a WebUI password or clear the username to disable authentication")
-		return
+		return errors.New("set a WebUI password or clear the username to disable authentication")
 	}
 	if req.DisableClashAPI {
 		settings.ClashAPIPort = 0
@@ -586,8 +633,7 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	if req.RotationMode != nil {
 		mode := strings.ToLower(strings.TrimSpace(*req.RotationMode))
 		if mode != "urltest" && mode != "random" && mode != "roundrobin" && mode != "fixed" {
-			writeError(w, http.StatusBadRequest, "rotation_mode must be 'urltest', 'random', 'roundrobin', or 'fixed'")
-			return
+			return errors.New("rotation_mode must be 'urltest', 'random', 'roundrobin', or 'fixed'")
 		}
 		settings.RotationMode = mode
 	}
@@ -599,8 +645,7 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.URLTestInterval != nil {
 		if *req.URLTestInterval < 5 {
-			writeError(w, http.StatusBadRequest, "urltest_interval must be at least 5 seconds")
-			return
+			return errors.New("urltest_interval must be at least 5 seconds")
 		}
 		settings.URLTestInterval = *req.URLTestInterval
 	}
@@ -609,8 +654,7 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.RandomInterval != nil {
 		if *req.RandomInterval < 1 {
-			writeError(w, http.StatusBadRequest, "random_interval must be at least 1 second")
-			return
+			return errors.New("random_interval must be at least 1 second")
 		}
 		settings.RandomInterval = *req.RandomInterval
 	}
@@ -635,26 +679,26 @@ func (h *Handler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 			u.Repo = *req.Update.Repo
 		}
 		if err := updater.ValidateConfig(u); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
+			return err
 		}
 		settings.Update = store.NormalizeUpdateSettings(u)
 	}
 
-	if err := h.store.SetSettings(settings); err != nil {
-		writeError(w, http.StatusInternalServerError, "save settings: "+err.Error())
-		return
-	}
-
-	if h.updater != nil && previousUpdate != settings.Update {
-		h.updater.PolicyChanged(previousUpdate)
-	}
-	writeJSON(w, http.StatusOK, toSettingsResponse(h.store.GetSettings()))
+	return nil
 }
 
 func (h *Handler) RestartEngine(w http.ResponseWriter, r *http.Request) {
-	go h.engine.Restart()
-	writeJSON(w, http.StatusOK, map[string]string{"status": "restarting"})
+	if !h.restarting.CompareAndSwap(false, true) {
+		writeError(w, http.StatusConflict, "engine restart already in progress")
+		return
+	}
+	defer h.restarting.Store(false)
+	if err := h.engine.Restart(); err != nil {
+		slog.Error("restart engine", "err", err)
+		writeError(w, http.StatusInternalServerError, "restart engine: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "restarted"})
 }
 
 func (h *Handler) SwitchMode(w http.ResponseWriter, r *http.Request) {
@@ -662,8 +706,7 @@ func (h *Handler) SwitchMode(w http.ResponseWriter, r *http.Request) {
 		Mode           string  `json:"mode"`
 		FixedAccountID *string `json:"fixed_account_id,omitempty"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	if !decodeRequest(w, r, &req, false) {
 		return
 	}
 
@@ -673,12 +716,14 @@ func (h *Handler) SwitchMode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	settings := h.store.GetSettings()
-	settings.RotationMode = mode
-	if req.FixedAccountID != nil {
-		settings.FixedAccountID = strings.TrimSpace(*req.FixedAccountID)
-	}
-	if err := h.store.SetSettings(settings); err != nil {
+	_, err := h.store.UpdateSettings(func(settings *store.Settings) error {
+		settings.RotationMode = mode
+		if req.FixedAccountID != nil {
+			settings.FixedAccountID = strings.TrimSpace(*req.FixedAccountID)
+		}
+		return nil
+	})
+	if err != nil {
 		slog.Error("persist mode switch", "err", err)
 		writeError(w, http.StatusInternalServerError, "save settings: "+err.Error())
 		return
@@ -730,8 +775,7 @@ func (h *Handler) ApplyUpdate(w http.ResponseWriter, r *http.Request) {
 		Version string `json:"version"`
 		Pending *bool  `json:"pending"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	if !decodeRequest(w, r, &req, true) {
 		return
 	}
 	if err := h.store.CheckUpgrade(); err != nil {
@@ -748,8 +792,9 @@ func (h *Handler) ApplyUpdate(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, err.Error())
 			return
 		}
-	} else {
-		h.updater.StartUpdate(req.Version)
+	} else if !h.updater.StartUpdate(req.Version) {
+		writeError(w, http.StatusConflict, "update already in progress or state changed")
+		return
 	}
 	writeJSON(w, http.StatusAccepted, h.updater.Status())
 }
@@ -801,11 +846,14 @@ func (h *Handler) CheckAccountIP(w http.ResponseWriter, r *http.Request) {
 	client := &http.Client{
 		Transport: &http.Transport{
 			DisableKeepAlives: true,
-			DialContext:       targetOut.DialContext,
+			DialContext: func(_ context.Context, network, addr string) (net.Conn, error) {
+				return targetOut.DialContext(ctx, network, addr)
+			},
 		},
 		Timeout: 15 * time.Second,
 	}
 
+	defer client.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://1.1.1.1/cdn-cgi/trace", nil)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "build request: "+err.Error())
@@ -857,42 +905,66 @@ func (h *Handler) StreamLogs(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	flusher, ok := w.(http.Flusher)
-	if !ok {
+	if _, ok := w.(http.Flusher); !ok {
 		http.Error(w, "streaming not supported", http.StatusInternalServerError)
 		return
 	}
-
+	controller := http.NewResponseController(w)
+	// Bound slow consumers without imposing an absolute lifetime on SSE.
+	writeDeadline := func() {
+		_ = controller.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	}
+	flush := func() error {
+		err := controller.Flush()
+		_ = controller.SetWriteDeadline(time.Time{})
+		return err
+	}
+	writeDeadline()
 	if h.logs == nil {
-		fmt.Fprintf(w, "data: [log streaming unavailable]\n\n")
-		flusher.Flush()
+		_, _ = io.WriteString(w, "data: [log streaming unavailable]\n\n")
+		_ = flush()
 		return
 	}
 
 	history, ch, unsub := h.logs.Subscribe()
 	defer unsub()
-
 	for _, line := range history {
-		fmt.Fprintf(w, "data: %s\n\n", line)
+		if _, err := fmt.Fprintf(w, "data: %s\n\n", line); err != nil {
+			return
+		}
 	}
-	flusher.Flush()
+	if flush() != nil {
+		return
+	}
 
 	heartbeat := time.NewTicker(20 * time.Second)
 	defer heartbeat.Stop()
-
-	ctx := r.Context()
 	for {
 		select {
-		case <-ctx.Done():
+		case <-r.Context().Done():
 			return
-		case <-h.streams.Done():
+		case <-h.lifetime.Done():
 			return
 		case line := <-ch:
-			fmt.Fprintf(w, "data: %s\n\n", line)
-			flusher.Flush()
+			writeDeadline()
+			// Drain a bounded burst into one flush without delaying single lines.
+			for remaining := min(len(ch), 63); ; remaining-- {
+				if _, err := fmt.Fprintf(w, "data: %s\n\n", line); err != nil {
+					return
+				}
+				if remaining == 0 {
+					break
+				}
+				line = <-ch
+			}
 		case <-heartbeat.C:
-			fmt.Fprintf(w, ": ping\n\n")
-			flusher.Flush()
+			writeDeadline()
+			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
+				return
+			}
+		}
+		if flush() != nil {
+			return
 		}
 	}
 }

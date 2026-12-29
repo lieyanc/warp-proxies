@@ -45,8 +45,8 @@ func makeTestMASQUEAccount(t *testing.T, id, name string) store.Account {
 		PrivateKey:    clientKP.PrivateKeyBase64,
 		PublicKey:     clientKP.PublicKeyBase64,
 		PeerPublicKey: peerPEM,
-		Endpoint:      "162.159.198.1",
-		EndpointPort:  443,
+		Endpoint:      "127.0.0.1",
+		EndpointPort:  1,
 		SNI:           warp.DefaultMASQUESNI,
 		IPv4:          "172.16.0.2/32",
 		IPv6:          "2606:4700:110::2/128",
@@ -214,27 +214,26 @@ func TestMASQUEStackPacketEmission(t *testing.T) {
 	}
 }
 
-func TestEngineLifecycleGoolAndLegacySkip(t *testing.T) {
+func TestEngineLifecycleAndLegacySkip(t *testing.T) {
 	m1 := makeTestMASQUEAccount(t, "id-m1", "warp-1")
 	w1 := makeTestLegacyWGAccount(t, "id-w1", "legacy-wg")
-	outer := makeTestMASQUEAccount(t, "id-outer", "jp1-outer")
-	inner := makeTestMASQUEAccount(t, "id-inner", "jp1")
-	inner.GoolOuterID = outer.ID
-
-	accounts := []store.Account{m1, w1, outer, inner}
+	m2 := makeTestMASQUEAccount(t, "id-m2", "jp1")
+	disabled := makeTestMASQUEAccount(t, "id-disabled", "disabled")
+	disabled.Enabled = false
+	accounts := []store.Account{m1, w1, m2, disabled}
 
 	for _, mode := range []string{"fixed", "roundrobin", "random", "urltest"} {
 		t.Run(mode, func(t *testing.T) {
 			lv := new(slog.LevelVar)
-			eng := New(func() ([]store.Account, store.Settings) {
+			eng := New(func() store.EngineConfig {
 				s := store.DefaultSettings()
 				s.ProxyHost = "127.0.0.1"
 				s.SocksPort = 0 // disable listening ports in lifecycle test
 				s.HTTPPort = 0
 				s.RotationMode = mode
-				s.FixedAccountID = inner.ID
+				s.FixedAccountID = m2.ID
 				s.LogLevel = "debug"
-				return accounts, s
+				return store.EngineConfig{Accounts: accounts, Settings: s.EngineSettings()}
 			}, lv)
 
 			if err := eng.Start(); err != nil {
@@ -252,11 +251,11 @@ func TestEngineLifecycleGoolAndLegacySkip(t *testing.T) {
 			if _, ok := eng.OutboundByAccountID(m1.ID); !ok {
 				t.Fatalf("missing MASQUE account %s", m1.ID)
 			}
-			if _, ok := eng.OutboundByAccountID(inner.ID); !ok {
-				t.Fatalf("missing Gool inner account %s", inner.ID)
+			if _, ok := eng.OutboundByAccountID(m2.ID); !ok {
+				t.Fatalf("missing MASQUE account %s", m2.ID)
 			}
-			if _, ok := eng.OutboundByAccountID(outer.ID); !ok {
-				t.Fatalf("missing Gool outer account %s", outer.ID)
+			if _, ok := eng.OutboundByAccountID(disabled.ID); ok {
+				t.Fatal("disabled account was selectable")
 			}
 			if _, ok := eng.OutboundByAccountID(w1.ID); ok {
 				t.Fatalf("legacy WireGuard account %s should have been skipped", w1.ID)
@@ -281,11 +280,11 @@ func TestEngineLifecycleGoolAndLegacySkip(t *testing.T) {
 
 func TestEngineIdleWhenOnlyLegacyAccounts(t *testing.T) {
 	w1 := makeTestLegacyWGAccount(t, "id-w1", "legacy-wg")
-	eng := New(func() ([]store.Account, store.Settings) {
+	eng := New(func() store.EngineConfig {
 		s := store.DefaultSettings()
 		s.SocksPort = 0
 		s.HTTPPort = 0
-		return []store.Account{w1}, s
+		return store.EngineConfig{Accounts: []store.Account{w1}, Settings: s.EngineSettings()}
 	}, nil)
 
 	if err := eng.Start(); err != nil {
@@ -296,33 +295,11 @@ func TestEngineIdleWhenOnlyLegacyAccounts(t *testing.T) {
 	}
 }
 
-func TestIncompleteGoolNeverBecomesDirectOutbound(t *testing.T) {
-	outer := makeTestMASQUEAccount(t, "outer", "outer")
-	inner := makeTestMASQUEAccount(t, "inner", "inner")
-	inner.GoolOuterID = outer.ID
-	disabledOuter, disabledInner := outer, inner
-	disabledOuter.Enabled, disabledInner.Enabled = false, false
-	for name, accounts := range map[string][]store.Account{
-		"missing outer":  {inner},
-		"legacy outer":   {makeTestLegacyWGAccount(t, outer.ID, outer.Name), inner},
-		"disabled outer": {disabledOuter, inner},
-		"disabled inner": {outer, disabledInner},
-	} {
-		t.Run(name, func(t *testing.T) {
-			tunnels, selectable, err := buildAndStartTunnels(accounts)
-			defer closeTunnelsReverse(tunnels)
-			if err != ErrNoAccounts || len(tunnels) != 0 || len(selectable) != 0 {
-				t.Fatalf("got %d tunnels, %d selectable, err=%v", len(tunnels), len(selectable), err)
-			}
-		})
-	}
-}
-
 func TestBalancerModes(t *testing.T) {
 	t.Run("fixed", func(t *testing.T) {
 		m1 := newMockOutbound("a1", "masque-1", 0, nil)
 		m2 := newMockOutbound("a2", "masque-2", 0, nil)
-		bal, err := NewBalancer([]Outbound{m1, m2}, nil, BalancerConfig{
+		bal, err := NewBalancer([]Outbound{m1, m2}, BalancerConfig{
 			Mode:           "fixed",
 			FixedAccountID: "a2",
 		})
@@ -341,7 +318,7 @@ func TestBalancerModes(t *testing.T) {
 	t.Run("roundrobin", func(t *testing.T) {
 		m1 := newMockOutbound("a1", "masque-1", 0, nil)
 		m2 := newMockOutbound("a2", "masque-2", 0, nil)
-		bal, err := NewBalancer([]Outbound{m1, m2}, nil, BalancerConfig{
+		bal, err := NewBalancer([]Outbound{m1, m2}, BalancerConfig{
 			Mode: "roundrobin",
 		})
 		if err != nil {
@@ -370,7 +347,7 @@ func TestBalancerModes(t *testing.T) {
 		slow := newMockOutbound("a1", "masque-slow", 120*time.Millisecond, backendLn)
 		fast := newMockOutbound("a2", "masque-fast", 5*time.Millisecond, backendLn)
 
-		bal, err := NewBalancer([]Outbound{slow, fast}, nil, BalancerConfig{
+		bal, err := NewBalancer([]Outbound{slow, fast}, BalancerConfig{
 			Mode:             "urltest",
 			URLTestURL:       "http://probe.internal/generate_204",
 			URLTestInterval:  10 * time.Second,
@@ -404,7 +381,7 @@ func TestProxySOCKS5AndHTTPMixed(t *testing.T) {
 	defer backendSrv.Close()
 
 	mockOut := newMockOutbound("m1", "masque-test", 0, backendLn)
-	bal, err := NewBalancer([]Outbound{mockOut}, nil, BalancerConfig{Mode: "fixed"})
+	bal, err := NewBalancer([]Outbound{mockOut}, BalancerConfig{Mode: "fixed"})
 	if err != nil {
 		t.Fatalf("NewBalancer: %v", err)
 	}
@@ -518,30 +495,26 @@ func TestProxySOCKS5AndHTTPMixed(t *testing.T) {
 }
 
 func TestSOCKS5UDPEncodeDecode(t *testing.T) {
-	v4Target := netip.MustParseAddrPort("1.1.1.1:53")
-	pkt := encodeSOCKS5UDP(v4Target, []byte("dns-query"))
-	host, port, payload, err := decodeSOCKS5UDP(pkt)
-	if err != nil {
-		t.Fatalf("decode IPv4: %v", err)
-	}
-	if host != "1.1.1.1" || port != 53 || string(payload) != "dns-query" {
-		t.Fatalf("got (%q, %d, %q)", host, port, string(payload))
-	}
-
-	v6Target := netip.MustParseAddrPort("[2606:4700:4700::1111]:443")
-	pkt6 := encodeSOCKS5UDP(v6Target, []byte("quic-data"))
-	host6, port6, payload6, err := decodeSOCKS5UDP(pkt6)
-	if err != nil {
-		t.Fatalf("decode IPv6: %v", err)
-	}
-	if host6 != "2606:4700:4700::1111" || port6 != 443 || string(payload6) != "quic-data" {
-		t.Fatalf("got (%q, %d, %q)", host6, port6, string(payload6))
-	}
-
-	// Fragmented UDP packets must be rejected per RFC 1928.
-	pkt[2] = 0x01
-	if _, _, _, err := decodeSOCKS5UDP(pkt); err == nil {
-		t.Fatalf("expected error on fragmented SOCKS5 UDP packet")
+	for _, tc := range []struct {
+		target string
+		body   string
+		atyp   byte
+	}{
+		{"1.1.1.1:53", "dns-query", socksAtypIPv4},
+		{"[2606:4700:4700::1111]:443", "quic-data", socksAtypIPv6},
+	} {
+		target := netip.MustParseAddrPort(tc.target)
+		buf := append(make([]byte, udpHeadroom), tc.body...)
+		pkt := prependSOCKS5UDP(target, buf)
+		dest, payload, err := decodeSOCKS5UDP(pkt)
+		if err != nil || pkt[3] != tc.atyp || dest.ip != target.Addr() || dest.port != target.Port() || string(payload) != tc.body {
+			t.Fatalf("decode %s = %+v, %q, %v", tc.target, dest, payload, err)
+		}
+		// Fragmented UDP packets must be rejected per RFC 1928.
+		pkt[2] = 0x01
+		if _, _, err := decodeSOCKS5UDP(pkt); err == nil {
+			t.Fatal("expected error on fragmented SOCKS5 UDP packet")
+		}
 	}
 }
 

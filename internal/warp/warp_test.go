@@ -1,6 +1,7 @@
 package warp
 
 import (
+	"context"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
@@ -154,7 +155,7 @@ func TestRegisterAndEnrollMASQUEWithAPIFallback(t *testing.T) {
 		},
 	}
 
-	acc, err := c.Register("warp-1", "", "", 0, "")
+	acc, err := c.Register(t.Context(), "warp-1", "", "", 0, "")
 	if err != nil {
 		t.Fatalf("Register(default MASQUE): %v", err)
 	}
@@ -184,4 +185,36 @@ func TestRegisterAndEnrollMASQUEWithAPIFallback(t *testing.T) {
 func jsonString(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
+}
+
+func TestWARPRequestLimitsAndRetries(t *testing.T) {
+	for name, fn := range map[string]roundTripFunc{
+		"transport error": func(*http.Request) (*http.Response, error) {
+			return nil, io.ErrUnexpectedEOF
+		},
+		"oversized response": func(*http.Request) (*http.Response, error) {
+			return makeHTTPResponse(http.StatusOK, strings.Repeat("x", maxAPIResponseBytes+1)), nil
+		},
+		"request canceled": func(r *http.Request) (*http.Response, error) {
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var calls int
+			c := &Client{httpClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				if name == "request canceled" {
+					cancel()
+				}
+				return fn(req)
+			})}}
+			_, _, err := c.doAPI(ctx, http.MethodPost, "reg", "", nil)
+			if err == nil || calls != 1 {
+				t.Fatalf("calls = %d, err = %v", calls, err)
+			}
+		})
+	}
 }

@@ -56,6 +56,7 @@ func newApplication(eng *engine.Engine, srv *web.Server, cancel context.CancelFu
 func (a *application) shutdown(reason string) error {
 	a.shutdownOnce.Do(func() {
 		slog.Info("shutdown requested", "reason", reason)
+		a.cancel()
 
 		httpCtx, cancelHTTP := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancelHTTP()
@@ -67,8 +68,6 @@ func (a *application) shutdown(reason string) error {
 		if err := a.engine.Stop(); err != nil {
 			errs = append(errs, fmt.Errorf("stop engine: %w", err))
 		}
-		a.cancel()
-
 		a.shutdownErr = errors.Join(errs...)
 	})
 
@@ -185,9 +184,8 @@ func serve(s *store.Store, logBuf *web.LogBuffer, logLevel *slog.LevelVar) error
 
 	// Initialize WARP client & pure-Go MASQUE engine
 	warpClient := warp.NewClient()
-	eng := engine.New(func() ([]store.Account, store.Settings) {
-		return s.GetEnabledAccounts(), s.GetSettings()
-	}, logLevel)
+	defer warpClient.CloseIdleConnections()
+	eng := engine.New(s.EngineConfig, logLevel)
 
 	if err := eng.Start(); err != nil {
 		if isAddressInUseError(err) {

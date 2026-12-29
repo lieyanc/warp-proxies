@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/sagernet/gvisor/pkg/buffer"
 	"github.com/sagernet/gvisor/pkg/tcpip"
@@ -24,6 +26,7 @@ import (
 
 const (
 	masqueNICID = tcpip.NICID(1)
+	masqueMTU   = 1280 // IPv6 minimum link MTU
 
 	masqueTCPRXMin = 4 << 10
 	masqueTCPRXDef = 2 << 20
@@ -31,6 +34,10 @@ const (
 	masqueTCPTXMin = 4 << 10
 	masqueTCPTXDef = 1 << 20
 	masqueTCPTXMax = 4 << 20
+
+	// Give the packet pump a chance to drain a transient TCP burst without
+	// growing the queue or blocking gVisor indefinitely on a stalled link.
+	tcpQueueWait = 500 * time.Microsecond
 )
 
 // masqueStack is a standalone userspace TCP/IP stack backed by gVisor.
@@ -42,6 +49,7 @@ type masqueStack struct {
 	outbound     chan *stack.PacketBuffer
 	done         chan struct{}
 	closeOnce    sync.Once
+	lifecycle    sync.RWMutex // exclude stack teardown during endpoint creation and packet delivery
 	dispatcher   stack.NetworkDispatcher
 	inet4Address netip.Addr
 	inet6Address netip.Addr
@@ -49,7 +57,7 @@ type masqueStack struct {
 
 func newMASQUEStack(addresses []netip.Prefix, mtu uint32) (*masqueStack, error) {
 	if mtu == 0 {
-		mtu = 1280
+		mtu = masqueMTU
 	}
 	ms := &masqueStack{
 		mtu:      mtu,
@@ -71,7 +79,7 @@ func newMASQUEStack(addresses []netip.Prefix, mtu uint32) (*masqueStack, error) 
 	})
 
 	if tcpipErr := ipStack.CreateNIC(masqueNICID, (*masqueLinkEndpoint)(ms)); tcpipErr != nil {
-		ipStack.Close()
+		ipStack.Destroy()
 		return nil, fmt.Errorf("create gvisor NIC: %s", tcpipErr)
 	}
 
@@ -105,13 +113,13 @@ func newMASQUEStack(addresses []netip.Prefix, mtu uint32) (*masqueStack, error) 
 			protoAddr.Protocol = ipv6.ProtocolNumber
 		}
 		if tcpipErr := ipStack.AddProtocolAddress(masqueNICID, protoAddr, stack.AddressProperties{}); tcpipErr != nil {
-			ipStack.Close()
+			ipStack.Destroy()
 			return nil, fmt.Errorf("add gvisor address %s: %s", prefix, tcpipErr)
 		}
 	}
 
 	if !ms.inet4Address.IsValid() && !ms.inet6Address.IsValid() {
-		ipStack.Close()
+		ipStack.Destroy()
 		return nil, errors.New("masque stack requires at least one IPv4 or IPv6 address")
 	}
 
@@ -123,10 +131,23 @@ func (s *masqueStack) HasIPv4() bool { return s.inet4Address.IsValid() }
 func (s *masqueStack) HasIPv6() bool { return s.inet6Address.IsValid() }
 
 func (s *masqueStack) DialContext(ctx context.Context, network string, destination netip.AddrPort) (net.Conn, error) {
+	s.lifecycle.RLock()
+	defer s.lifecycle.RUnlock()
+	select {
+	case <-s.done:
+		return nil, net.ErrClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+	}
 	if !destination.IsValid() {
 		return nil, fmt.Errorf("%w: invalid destination %v", os.ErrInvalid, destination)
 	}
 	destAddr := destination.Addr().Unmap()
+	if (destAddr.Is6() && (network == "tcp4" || network == "udp4")) ||
+		(destAddr.Is4() && (network == "tcp6" || network == "udp6")) {
+		return nil, fmt.Errorf("address %s does not match network %s", destAddr, network)
+	}
 	remote := tcpip.FullAddress{
 		NIC:  masqueNICID,
 		Port: destination.Port(),
@@ -139,15 +160,30 @@ func (s *masqueStack) DialContext(ctx context.Context, network string, destinati
 
 	switch network {
 	case "tcp", "tcp4", "tcp6":
-		return dialMASQUETCP(ctx, s.ipStack, bind, remote, networkProto)
+		conn, err := dialMASQUETCP(ctx, s.done, s.ipStack, bind, remote, networkProto)
+		if err != nil {
+			return nil, err
+		}
+		return conn, nil
 	case "udp", "udp4", "udp6":
-		return gonet.DialUDP(s.ipStack, &bind, &remote, networkProto)
+		conn, err := gonet.DialUDP(s.ipStack, &bind, &remote, networkProto)
+		if err != nil {
+			return nil, err
+		}
+		return conn, nil
 	default:
 		return nil, fmt.Errorf("unsupported network %q", network)
 	}
 }
 
 func (s *masqueStack) ListenPacket(isV6 bool) (net.PacketConn, error) {
+	s.lifecycle.RLock()
+	defer s.lifecycle.RUnlock()
+	select {
+	case <-s.done:
+		return nil, net.ErrClosed
+	default:
+	}
 	isV4 := !isV6
 	if isV4 && !s.inet4Address.IsValid() && s.inet6Address.IsValid() {
 		isV4 = false
@@ -156,7 +192,11 @@ func (s *masqueStack) ListenPacket(isV6 bool) (net.PacketConn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return gonet.DialUDP(s.ipStack, &bind, nil, networkProto)
+	pc, err := gonet.DialUDP(s.ipStack, &bind, nil, networkProto)
+	if err != nil {
+		return nil, err
+	}
+	return pc, nil
 }
 
 func (s *masqueStack) localBindFor(isV4 bool) (tcpip.FullAddress, tcpip.NetworkProtocolNumber, error) {
@@ -190,9 +230,21 @@ func (s *masqueStack) ReadPacket(ctx context.Context, dst []byte) (int, error) {
 			return 0, os.ErrClosed
 		}
 		defer pkt.DecRef()
+		if pkt.Size() > len(dst) {
+			return 0, io.ErrShortBuffer
+		}
+		// AsSlices allocates a slice per packet. Skip unused header space
+		// directly in the borrowed views while holding the packet reference.
+		views, offset := pkt.AsViewList()
 		var n int
-		for _, view := range pkt.AsSlices() {
-			n += copy(dst[n:], view)
+		for view := views.Front(); view != nil; view = view.Next() {
+			data := view.AsSlice()
+			if offset >= len(data) {
+				offset -= len(data)
+				continue
+			}
+			n += copy(dst[n:], data[offset:])
+			offset = 0
 		}
 		return n, nil
 	}
@@ -200,6 +252,8 @@ func (s *masqueStack) ReadPacket(ctx context.Context, dst []byte) (int, error) {
 
 // DeliverPacket injects an inbound IP packet received from the MASQUE tunnel into gVisor.
 func (s *masqueStack) DeliverPacket(pkt []byte) {
+	s.lifecycle.RLock()
+	defer s.lifecycle.RUnlock()
 	if len(pkt) == 0 || s.dispatcher == nil {
 		return
 	}
@@ -229,6 +283,8 @@ func (s *masqueStack) DeliverPacket(pkt []byte) {
 func (s *masqueStack) Close() error {
 	s.closeOnce.Do(func() {
 		close(s.done)
+		s.lifecycle.Lock()
+		defer s.lifecycle.Unlock()
 		s.ipStack.Close()
 		for _, ep := range s.ipStack.CleanupEndpoints() {
 			ep.Abort()
@@ -246,7 +302,7 @@ func (s *masqueStack) Close() error {
 	return nil
 }
 
-func dialMASQUETCP(ctx context.Context, s *stack.Stack, localAddr, remoteAddr tcpip.FullAddress, network tcpip.NetworkProtocolNumber) (*gonet.TCPConn, error) {
+func dialMASQUETCP(ctx context.Context, done <-chan struct{}, s *stack.Stack, localAddr, remoteAddr tcpip.FullAddress, network tcpip.NetworkProtocolNumber) (*gonet.TCPConn, error) {
 	var wq waiter.Queue
 	ep, tcpipErr := s.NewEndpoint(tcp.ProtocolNumber, network, &wq)
 	if tcpipErr != nil {
@@ -274,8 +330,11 @@ func dialMASQUETCP(ctx context.Context, s *stack.Stack, localAddr, remoteAddr tc
 	connErr := ep.Connect(remoteAddr)
 	if _, ok := connErr.(*tcpip.ErrConnectStarted); ok {
 		select {
+		case <-done:
+			ep.Abort()
+			return nil, net.ErrClosed
 		case <-ctx.Done():
-			ep.Close()
+			ep.Abort()
 			return nil, ctx.Err()
 		case <-notifyCh:
 		}
@@ -300,38 +359,52 @@ var _ stack.LinkEndpoint = (*masqueLinkEndpoint)(nil)
 
 type masqueLinkEndpoint masqueStack
 
-func (ep *masqueLinkEndpoint) MTU() uint32                                { return ep.mtu }
-func (ep *masqueLinkEndpoint) SetMTU(mtu uint32)                          { ep.mtu = mtu }
-func (ep *masqueLinkEndpoint) MaxHeaderLength() uint16                    { return 0 }
-func (ep *masqueLinkEndpoint) LinkAddress() tcpip.LinkAddress             { return "" }
-func (ep *masqueLinkEndpoint) SetLinkAddress(addr tcpip.LinkAddress)      {}
-func (ep *masqueLinkEndpoint) Capabilities() stack.LinkEndpointCapabilities { return stack.CapabilityRXChecksumOffload }
-func (ep *masqueLinkEndpoint) Attach(dispatcher stack.NetworkDispatcher)  { ep.dispatcher = dispatcher }
-func (ep *masqueLinkEndpoint) IsAttached() bool                           { return ep.dispatcher != nil }
-func (ep *masqueLinkEndpoint) Wait()                                      {}
-func (ep *masqueLinkEndpoint) ARPHardwareType() header.ARPHardwareType    { return header.ARPHardwareNone }
-func (ep *masqueLinkEndpoint) AddHeader(*stack.PacketBuffer)              {}
-func (ep *masqueLinkEndpoint) ParseHeader(*stack.PacketBuffer) bool       { return true }
-func (ep *masqueLinkEndpoint) Close()                                     {}
-func (ep *masqueLinkEndpoint) SetOnCloseAction(func())                    {}
+func (ep *masqueLinkEndpoint) MTU() uint32                           { return ep.mtu }
+func (ep *masqueLinkEndpoint) SetMTU(mtu uint32)                     { ep.mtu = mtu }
+func (ep *masqueLinkEndpoint) MaxHeaderLength() uint16               { return 0 }
+func (ep *masqueLinkEndpoint) LinkAddress() tcpip.LinkAddress        { return "" }
+func (ep *masqueLinkEndpoint) SetLinkAddress(addr tcpip.LinkAddress) {}
+func (ep *masqueLinkEndpoint) Capabilities() stack.LinkEndpointCapabilities {
+	return stack.CapabilityRXChecksumOffload
+}
+func (ep *masqueLinkEndpoint) Attach(dispatcher stack.NetworkDispatcher) { ep.dispatcher = dispatcher }
+func (ep *masqueLinkEndpoint) IsAttached() bool                          { return ep.dispatcher != nil }
+func (ep *masqueLinkEndpoint) Wait()                                     {}
+func (ep *masqueLinkEndpoint) ARPHardwareType() header.ARPHardwareType   { return header.ARPHardwareNone }
+func (ep *masqueLinkEndpoint) AddHeader(*stack.PacketBuffer)             {}
+func (ep *masqueLinkEndpoint) ParseHeader(*stack.PacketBuffer) bool      { return true }
+func (ep *masqueLinkEndpoint) Close()                                    {}
+func (ep *masqueLinkEndpoint) SetOnCloseAction(func())                   {}
 
 func (ep *masqueLinkEndpoint) WritePackets(list stack.PacketBufferList) (int, tcpip.Error) {
-	for _, pkt := range list.AsSlice() {
+	for i, pkt := range list.AsSlice() {
 		select {
 		case <-ep.done:
-			return 0, &tcpip.ErrClosedForSend{}
+			return i, &tcpip.ErrClosedForSend{}
 		default:
 		}
 		pkt.IncRef()
 		select {
 		case <-ep.done:
 			pkt.DecRef()
-			return 0, &tcpip.ErrClosedForSend{}
+			return i, &tcpip.ErrClosedForSend{}
 		case ep.outbound <- pkt:
+			continue
 		default:
-			// Drop on TX ring overflow so gVisor TCP/UDP congestion control backs off cleanly.
-			pkt.DecRef()
 		}
+		// Only pay for a timer under TCP backpressure. UDP remains
+		// nonblocking, including when the transport is reconnecting.
+		if pkt.TransportProtocolNumber == tcp.ProtocolNumber {
+			select {
+			case ep.outbound <- pkt:
+				continue
+			case <-ep.done:
+				pkt.DecRef()
+				return i, &tcpip.ErrClosedForSend{}
+			case <-time.After(tcpQueueWait):
+			}
+		}
+		pkt.DecRef()
 	}
 	return list.Len(), nil
 }
