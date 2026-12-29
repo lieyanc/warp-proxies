@@ -144,7 +144,7 @@ export function AppSidebar() {
               variant="outline"
               className="text-[10px] uppercase group-data-[collapsible=icon]:hidden"
             >
-              {status.mode}
+              {status.active_mode || status.mode}
             </Badge>
           )}
         </div>

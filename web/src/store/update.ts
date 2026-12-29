@@ -1,4 +1,5 @@
 import { create } from "zustand"
+import { shallow } from "zustand/shallow"
 import { toast } from "sonner"
 
 import { api, ApiError } from "@/lib/api"
@@ -20,6 +21,7 @@ interface UpdateStore {
 
 let pollTimer: ReturnType<typeof setTimeout> | null = null
 let pollingActive = false
+let statusRequest: AbortController | null = null
 let seenVersionKey: string | null = null
 let sawApplying = false
 let reloading = false
@@ -62,7 +64,7 @@ function receiveStatus(data: UpdateStatus) {
     sawApplying = false
   }
 
-  useUpdate.setState({ snapshot: data })
+  if (!shallow(useUpdate.getState().snapshot, data)) useUpdate.setState({ snapshot: data })
 }
 
 function isBusyState(state: UpdateStatus["state"] | undefined): boolean {
@@ -76,7 +78,7 @@ function scheduleNextPoll() {
   const delay = isBusyState(state) || sawApplying ? 1500 : 10000
   pollTimer = setTimeout(async () => {
     if (!pollingActive) return
-    if (!document.hidden) {
+    if (!document.hidden && !statusRequest) {
       await useUpdate.getState().loadStatus(true)
     }
     scheduleNextPoll()
@@ -90,14 +92,19 @@ export const useUpdate = create<UpdateStore>((set, get) => ({
   dismissing: false,
 
   loadStatus: async (silent = false) => {
+    statusRequest?.abort()
+    const controller = new AbortController()
+    statusRequest = controller
     try {
-      const data = await api<UpdateStatus>("/api/update/status")
-      receiveStatus(data)
+      const data = await api<UpdateStatus>("/api/update/status", { signal: controller.signal, timeoutMs: 15000 })
+      if (!controller.signal.aborted) receiveStatus(data)
     } catch (err) {
-      if (!silent && !(err instanceof ApiError && err.status === 401)) {
+      if (!controller.signal.aborted && !silent && !(err instanceof ApiError && err.status === 401)) {
         toast.error(err instanceof ApiError ? err.message : "Failed to fetch update status")
       }
       /* Keep polling during service restart when applying */
+    } finally {
+      if (statusRequest === controller) statusRequest = null
     }
   },
 
@@ -134,6 +141,7 @@ export const useUpdate = create<UpdateStore>((set, get) => ({
         await get().loadStatus(true)
       }
       const next = await api<UpdateStatus>("/api/update/apply", { method: "POST", body: target })
+      statusRequest?.abort()
       receiveStatus(next)
       if (!pollingActive) {
         get().startPolling()
@@ -155,6 +163,7 @@ export const useUpdate = create<UpdateStore>((set, get) => ({
     set({ dismissing: true })
     try {
       const next = await api<UpdateStatus>("/api/update/dismiss", { method: "POST", body: {} })
+      statusRequest?.abort()
       receiveStatus(next)
       toast.success("Pending update dismissed")
     } catch (err) {
@@ -175,6 +184,7 @@ export const useUpdate = create<UpdateStore>((set, get) => ({
 
   stopPolling: () => {
     pollingActive = false
+    statusRequest?.abort()
     if (pollTimer) {
       clearTimeout(pollTimer)
       pollTimer = null

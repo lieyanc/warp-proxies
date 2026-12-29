@@ -16,15 +16,16 @@ import {
 import { copyText } from "@/lib/api"
 import type { RotationMode } from "@/lib/types"
 import { cn } from "@/lib/utils"
-import { getSelectableFixedAccounts, useApp } from "@/store/app"
-import { AddAccountDialog, BatchAddDialog, GoolPairDialog } from "@/components/account-dialogs"
+import { useFixedAccountOptions } from "@/hooks/use-fixed-account-options"
+import { useApp } from "@/store/app"
+import { AddAccountDialog, BatchAddDialog } from "@/components/account-dialogs"
 import { MigrationNotice } from "@/components/migration-notice"
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Field, FieldLabel } from "@/components/ui/field"
-import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { Select, SelectContent, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Spinner } from "@/components/ui/spinner"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
@@ -47,20 +48,16 @@ export function OverviewPage() {
 
   const [addOpen, setAddOpen] = useState(false)
   const [batchOpen, setBatchOpen] = useState(false)
-  const [goolOpen, setGoolOpen] = useState(false)
   const [switching, setSwitching] = useState(false)
 
-  const selectable = getSelectableFixedAccounts(accounts)
-  const fixedItems = [
-    { value: "__auto__", label: selectable.length > 0 ? "First enabled account" : "No enabled MASQUE accounts" },
-    ...selectable.map((a) => ({ value: a.id, label: a.name })),
-  ]
+  const { items: fixedItems, options: fixedOptions, selectable } = useFixedAccountOptions(accounts)
   const currentFixed = status?.fixed_account_id && selectable.some((a) => a.id === status.fixed_account_id)
     ? status.fixed_account_id
     : "__auto__"
 
-  const socksAddr = status && status.socks_port > 0 ? `${status.proxy_host}:${status.socks_port}` : "Disabled"
-  const httpAddr = status && status.http_port > 0 ? `${status.proxy_host}:${status.http_port}` : "Disabled"
+  const socksAddr = status?.socks_addr || "Disabled"
+  const httpAddr = status?.http_addr || "Disabled"
+  const activeMode = status?.active_mode || status?.mode
 
   async function onModeSelect(values: string[]) {
     const next = values[0] as RotationMode | undefined
@@ -92,7 +89,7 @@ export function OverviewPage() {
     }
   }
 
-  const activeModeInfo = MODE_OPTIONS.find((m) => m.value === status?.mode)
+  const activeModeInfo = MODE_OPTIONS.find((m) => m.value === activeMode)
 
   return (
     <div className="flex flex-col gap-6">
@@ -148,7 +145,7 @@ export function OverviewPage() {
           <CardHeader>
             <CardDescription>Active MASQUE Tunnels</CardDescription>
             <CardTitle className="text-2xl font-semibold tabular-nums">
-              {status ? status.masque_enabled : <Skeleton className="h-7 w-12" />}
+              {status ? (status.active_tunnels ?? status.masque_enabled) : <Skeleton className="h-7 w-12" />}
             </CardTitle>
             <CardAction>
               <NetworkIcon className="size-4 text-muted-foreground" />
@@ -163,7 +160,7 @@ export function OverviewPage() {
           <CardHeader>
             <CardDescription>Rotation Mode</CardDescription>
             <CardTitle className="text-lg font-semibold uppercase">
-              {status ? status.mode : <Skeleton className="h-6 w-20" />}
+              {status ? activeMode : <Skeleton className="h-6 w-20" />}
             </CardTitle>
             <CardAction>
               <ShuffleIcon className="size-4 text-muted-foreground" />
@@ -222,7 +219,7 @@ export function OverviewPage() {
           <CardHeader>
             <CardTitle>Balancer &amp; Outbound Routing</CardTitle>
             <CardDescription>
-              Select how proxy connections are distributed across enabled MASQUE tunnels.
+              Select a routing mode and restart the engine to apply it.
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-4">
@@ -254,15 +251,7 @@ export function OverviewPage() {
                 <SelectTrigger id="overviewFixedNode" className="w-full">
                   <SelectValue />
                 </SelectTrigger>
-                <SelectContent>
-                  <SelectGroup>
-                    {fixedItems.map((item) => (
-                      <SelectItem key={item.value} value={item.value}>
-                        {item.label}
-                      </SelectItem>
-                    ))}
-                  </SelectGroup>
-                </SelectContent>
+                <SelectContent>{fixedOptions}</SelectContent>
               </Select>
             </Field>
           </CardContent>
@@ -281,10 +270,6 @@ export function OverviewPage() {
             <Button variant="outline" className="justify-start" onClick={() => setBatchOpen(true)}>
               <LayersIcon data-icon="inline-start" />
               Batch Register (1–20)
-            </Button>
-            <Button variant="outline" className="justify-start" onClick={() => setGoolOpen(true)}>
-              <NetworkIcon data-icon="inline-start" />
-              Create Gool Pair
             </Button>
             <Button
               variant={pendingRestart ? "default" : "secondary"}
@@ -339,11 +324,6 @@ export function OverviewPage() {
                   <Badge variant={a.protocol === "masque" ? "success" : "warning"} className="h-4 px-1.5 text-[10px]">
                     {a.protocol === "masque" ? "MASQUE" : "WG"}
                   </Badge>
-                  {a.gool_outer_id && (
-                    <Badge variant="secondary" className="h-4 px-1.5 text-[10px]">
-                      GOOL
-                    </Badge>
-                  )}
                 </div>
               ))}
               {accounts.length > 16 && (
@@ -358,7 +338,6 @@ export function OverviewPage() {
 
       <AddAccountDialog open={addOpen} onOpenChange={setAddOpen} />
       <BatchAddDialog open={batchOpen} onOpenChange={setBatchOpen} />
-      <GoolPairDialog open={goolOpen} onOpenChange={setGoolOpen} />
     </div>
   )
 }

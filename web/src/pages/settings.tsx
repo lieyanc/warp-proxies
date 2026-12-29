@@ -9,7 +9,8 @@ import {
 
 import { ApiError } from "@/lib/api"
 import type { LogLevel, RotationMode, SettingsResponse, UpdateChannel, UpdateSource } from "@/lib/types"
-import { getSelectableFixedAccounts, useApp, type SettingsTab } from "@/store/app"
+import { useFixedAccountOptions } from "@/hooks/use-fixed-account-options"
+import { useApp, type SettingsTab } from "@/store/app"
 import { useUpdate } from "@/store/update"
 import { UpdateStatusCard } from "@/components/update-panel"
 import { Badge } from "@/components/ui/badge"
@@ -164,11 +165,7 @@ function ProxySettingsForm({
     setRandomInterval(String(settings.random_interval))
   }, [settings])
 
-  const selectable = getSelectableFixedAccounts(accounts)
-  const fixedItems = [
-    { value: "__auto__", label: selectable.length > 0 ? "First enabled account" : "No enabled MASQUE accounts" },
-    ...selectable.map((a) => ({ value: a.id, label: a.name })),
-  ]
+  const { items: fixedItems, options: fixedOptions, selectable } = useFixedAccountOptions(accounts)
 
   async function onSubmit(e: FormEvent) {
     e.preventDefault()
@@ -349,13 +346,7 @@ function ProxySettingsForm({
                     onValueChange={(v) => { if (v !== null) setFixedAccountId(v) }}
                   >
                     <SelectTrigger id="setFixedAccount" className="w-full"><SelectValue /></SelectTrigger>
-                    <SelectContent>
-                      <SelectGroup>
-                        {fixedItems.map((item) => (
-                          <SelectItem key={item.value} value={item.value}>{item.label}</SelectItem>
-                        ))}
-                      </SelectGroup>
-                    </SelectContent>
+                    <SelectContent>{fixedOptions}</SelectContent>
                   </Select>
                 </Field>
               </div>

@@ -49,6 +49,7 @@ interface ApiOptions {
   method?: string
   body?: unknown
   signal?: AbortSignal
+  timeoutMs?: number
   skipUnauthorizedRedirect?: boolean
 }
 
@@ -71,7 +72,7 @@ export async function request(path: string, options: ApiOptions = {}): Promise<R
   })
 
   if (res.status === 401) {
-    if (!options.skipUnauthorizedRedirect && authToken === getStoredAuth()) {
+    if (!options.signal?.aborted && !options.skipUnauthorizedRedirect && authToken === getStoredAuth()) {
       clearStoredAuth()
       onUnauthorizedHandler?.()
     }
@@ -82,6 +83,24 @@ export async function request(path: string, options: ApiOptions = {}): Promise<R
 }
 
 export async function api<T = unknown>(path: string, options: ApiOptions = {}): Promise<T> {
+  const timeout = options.timeoutMs ?? (options.body === undefined && !options.method ? 30000 : 0)
+  if (!timeout || options.signal?.aborted) return fetchJSON<T>(path, options)
+
+  // The deadline covers reading the body too. Release the timer and caller
+  // listener immediately, including in browsers without AbortSignal.any.
+  const controller = new AbortController()
+  const abort = () => controller.abort()
+  const timer = setTimeout(abort, timeout)
+  options.signal?.addEventListener("abort", abort, { once: true })
+  try {
+    return await fetchJSON<T>(path, { ...options, signal: controller.signal })
+  } finally {
+    clearTimeout(timer)
+    options.signal?.removeEventListener("abort", abort)
+  }
+}
+
+async function fetchJSON<T>(path: string, options: ApiOptions): Promise<T> {
   const res = await request(path, options)
   const text = await res.text()
   let parsed: unknown = null
@@ -89,6 +108,7 @@ export async function api<T = unknown>(path: string, options: ApiOptions = {}): 
     try {
       parsed = JSON.parse(text)
     } catch {
+      if (res.ok) throw new ApiError("Invalid JSON response", res.status)
       parsed = { error: text }
     }
   }

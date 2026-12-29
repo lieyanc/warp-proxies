@@ -11,6 +11,12 @@ export interface StatusResponse {
   log_level: LogLevel
   account_count: number
   total_accounts: number
+  accounts_revision?: string
+  pending_restart?: boolean
+  active_mode?: RotationMode | ""
+  active_tunnels?: number
+  socks_addr?: string
+  http_addr?: string
   masque_enabled: number
   legacy_wg_count: number
   upgrade_blocked?: string
@@ -38,7 +44,6 @@ export interface Account {
   ipv6: string
   enabled: boolean
   created_at: string
-  gool_outer_id?: string
 }
 
 export interface UpdateSettings {

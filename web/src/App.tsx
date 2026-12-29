@@ -36,7 +36,7 @@ function DashboardShell() {
 
     const onVisibility = () => {
       if (!document.hidden) {
-        void useApp.getState().refreshCore(true)
+        void useApp.getState().refreshCore(true, true)
         void useUpdate.getState().loadStatus(true)
       }
     }
@@ -68,7 +68,7 @@ function DashboardShell() {
     if (refreshInterval <= 0) return
     const timer = setInterval(() => {
       if (!document.hidden) {
-        void useApp.getState().refreshCore(true)
+        void useApp.getState().refreshCore(true, true)
       }
     }, refreshInterval * 1000)
     return () => clearInterval(timer)

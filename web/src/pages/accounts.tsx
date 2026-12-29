@@ -1,7 +1,11 @@
-import { useMemo, useState } from "react"
+import { useMemo, useRef, useState } from "react"
 import { toast } from "sonner"
 import {
   ArrowUpRightIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
+  ChevronsLeftIcon,
+  ChevronsRightIcon,
   GlobeIcon,
   LayersIcon,
   NetworkIcon,
@@ -21,7 +25,6 @@ import {
   AddAccountDialog,
   BatchAddDialog,
   EditEndpointDialog,
-  GoolPairDialog,
 } from "@/components/account-dialogs"
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import {
@@ -36,7 +39,7 @@ import {
 } from "@/components/ui/alert-dialog"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
+import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card"
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group"
 import { Spinner } from "@/components/ui/spinner"
@@ -51,6 +54,8 @@ import {
 } from "@/components/ui/table"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 
+const PAGE_SIZE = 50
+
 export function AccountsPage() {
   const accounts = useApp((s) => s.accounts)
   const ipCache = useApp((s) => s.ipCache)
@@ -62,9 +67,10 @@ export function AccountsPage() {
   const checkAccountIP = useApp((s) => s.checkAccountIP)
 
   const [query, setQuery] = useState("")
+  const [page, setPage] = useState(0)
+  const header = useRef<HTMLDivElement>(null)
   const [addOpen, setAddOpen] = useState(false)
   const [batchOpen, setBatchOpen] = useState(false)
-  const [goolOpen, setGoolOpen] = useState(false)
   const [editing, setEditing] = useState<Account | null>(null)
   const [deleting, setDeleting] = useState<Account | null>(null)
   const [enrolling, setEnrolling] = useState<Account | null>(null)
@@ -73,11 +79,6 @@ export function AccountsPage() {
   const [busyIP, setBusyIP] = useState<Record<string, boolean>>({})
   const [busyEnroll, setBusyEnroll] = useState<Record<string, boolean>>({})
   const [deletingBusy, setDeletingBusy] = useState(false)
-
-  const outerIds = useMemo(
-    () => new Set(accounts.filter((a) => a.gool_outer_id).map((a) => a.gool_outer_id as string)),
-    [accounts]
-  )
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -90,6 +91,45 @@ export function AccountsPage() {
         a.protocol.toLowerCase().includes(q)
     )
   }, [accounts, query])
+
+  // Filter the entire pool, but only mount controls for the current page.
+  // When the last row on a page is deleted, show the preceding page.
+  const lastPage = Math.max(0, Math.ceil(filtered.length / PAGE_SIZE) - 1)
+  const currentPage = Math.min(page, lastPage)
+  const start = currentPage * PAGE_SIZE
+  const visible = filtered.slice(start, start + PAGE_SIZE)
+
+  function filterAccounts(value: string) {
+    setQuery(value)
+    setPage(0)
+  }
+
+  function goToPage(index: number) {
+    setPage(index)
+    header.current?.scrollIntoView({ block: "nearest" })
+  }
+
+  const pager = lastPage > 0 && (
+    <div className="flex w-full flex-wrap items-center justify-between gap-2">
+      <span className="text-xs text-muted-foreground tabular-nums">
+        {start + 1}–{start + visible.length} of {filtered.length}
+      </span>
+      <div className="flex items-center gap-1">
+        <Button variant="outline" size="icon-sm" aria-label="First page" disabled={currentPage === 0} onClick={() => goToPage(0)}>
+          <ChevronsLeftIcon />
+        </Button>
+        <Button variant="outline" size="icon-sm" aria-label="Previous page" disabled={currentPage === 0} onClick={() => goToPage(currentPage - 1)}>
+          <ChevronLeftIcon />
+        </Button>
+        <Button variant="outline" size="icon-sm" aria-label="Next page" disabled={currentPage === lastPage} onClick={() => goToPage(currentPage + 1)}>
+          <ChevronRightIcon />
+        </Button>
+        <Button variant="outline" size="icon-sm" aria-label="Last page" disabled={currentPage === lastPage} onClick={() => goToPage(lastPage)}>
+          <ChevronsRightIcon />
+        </Button>
+      </div>
+    </div>
+  )
 
   async function toggleEnabled(acc: Account, enabled: boolean) {
     setBusyToggle((m) => ({ ...m, [acc.id]: true }))
@@ -114,6 +154,7 @@ export function AccountsPage() {
     setBusyIP((m) => ({ ...m, [acc.id]: true }))
     try {
       const res = await checkAccountIP(acc.id)
+      if (!res) return
       const loc = res.loc ? ` (${res.loc}${res.colo ? ` / ${res.colo}` : ""})` : ""
       toast.success(`${acc.name} exit IP: ${res.ip}${loc}`)
     } catch (err) {
@@ -182,7 +223,7 @@ export function AccountsPage() {
       )}
 
       <Card>
-        <CardHeader className="gap-3 sm:flex sm:flex-row sm:items-center sm:justify-between">
+        <CardHeader ref={header} className="gap-3 sm:flex sm:flex-row sm:items-center sm:justify-between">
           <div className="flex flex-col gap-1">
             <CardTitle>WARP Accounts</CardTitle>
             <CardDescription className="tabular-nums">
@@ -198,7 +239,7 @@ export function AccountsPage() {
               <InputGroupInput
                 placeholder="Filter accounts…"
                 value={query}
-                onChange={(e) => setQuery(e.target.value)}
+                onChange={(e) => filterAccounts(e.target.value)}
               />
             </InputGroup>
             <Button size="sm" onClick={() => setAddOpen(true)}>
@@ -209,13 +250,10 @@ export function AccountsPage() {
               <LayersIcon data-icon="inline-start" />
               Batch Add
             </Button>
-            <Button variant="outline" size="sm" onClick={() => setGoolOpen(true)}>
-              <NetworkIcon data-icon="inline-start" />
-              Gool Pair
-            </Button>
           </div>
         </CardHeader>
 
+        {pager && <CardContent>{pager}</CardContent>}
         <CardContent className="px-0">
           {accounts.length === 0 ? (
             <div className="px-4 py-6">
@@ -226,7 +264,7 @@ export function AccountsPage() {
                   </EmptyMedia>
                   <EmptyTitle>No WARP accounts yet</EmptyTitle>
                   <EmptyDescription>
-                    Register a Cloudflare WARP MASQUE account or Gool nested pair to start routing proxy traffic.
+                    Register a Cloudflare WARP MASQUE account to start routing proxy traffic.
                   </EmptyDescription>
                 </EmptyHeader>
                 <EmptyContent>
@@ -248,7 +286,7 @@ export function AccountsPage() {
                   <EmptyDescription>Try a different search term or clear the filter.</EmptyDescription>
                 </EmptyHeader>
                 <EmptyContent>
-                  <Button variant="outline" size="sm" onClick={() => setQuery("")}>
+                  <Button variant="outline" size="sm" onClick={() => filterAccounts("")}>
                     Clear filter
                   </Button>
                 </EmptyContent>
@@ -267,27 +305,20 @@ export function AccountsPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {filtered.map((acc) => {
-                  const isOuter = outerIds.has(acc.id)
-                  const isInner = Boolean(acc.gool_outer_id)
+                {visible.map((acc) => {
                   const isMasque = acc.protocol === "masque"
-                  const outer = isInner ? accounts.find((a) => a.id === acc.gool_outer_id) : undefined
-                  const needsEnrollment = !isMasque || outer?.protocol === "wireguard"
-                  const unavailable = isInner && !outer?.enabled
                   const ipInfo = ipCache[acc.id]
                   const checkingIP = Boolean(busyIP[acc.id])
                   const enrollingNow = Boolean(busyEnroll[acc.id])
 
                   return (
-                    <TableRow key={acc.id} className={cn(isOuter && "opacity-60")}>
+                    <TableRow key={acc.id}>
                       <TableCell>
                         <div className="flex items-center gap-2">
                           <span className="font-medium">{acc.name}</span>
                           <Badge variant={isMasque ? "success" : "warning"}>
                             {isMasque ? "MASQUE" : "WG"}
                           </Badge>
-                          {isInner && <Badge variant="secondary">GOOL</Badge>}
-                          {isOuter && <Badge variant="outline">Outer</Badge>}
                         </div>
                       </TableCell>
 
@@ -309,9 +340,7 @@ export function AccountsPage() {
                       </TableCell>
 
                       <TableCell>
-                        {isOuter ? (
-                          <span className="text-xs text-muted-foreground">—</span>
-                        ) : ipInfo ? (
+                        {ipInfo ? (
                           <div className="flex items-center gap-1.5 font-mono text-xs tabular-nums">
                             <span>{ipInfo.ip}</span>
                             {ipInfo.loc && (
@@ -327,99 +356,91 @@ export function AccountsPage() {
                       </TableCell>
 
                       <TableCell>
-                        {isOuter ? (
-                          <span className="text-xs text-muted-foreground">Managed by inner</span>
-                        ) : (
-                          <div className="flex items-center gap-2">
-                            <Switch
-                              aria-label={`Toggle ${acc.name}`}
-                              checked={acc.enabled}
-                              disabled={Boolean(busyToggle[acc.id])}
-                              onCheckedChange={(checked) => void toggleEnabled(acc, checked === true)}
-                            />
-                            {acc.enabled && (needsEnrollment || unavailable) ? (
-                              <Badge variant="warning">{needsEnrollment ? "Enroll required" : "Outer unavailable"}</Badge>
-                            ) : (
-                              <span className={cn("text-xs", acc.enabled ? "text-success" : "text-muted-foreground")}>
-                                {acc.enabled ? "Enabled" : "Disabled"}
-                              </span>
-                            )}
-                          </div>
-                        )}
+                        <div className="flex items-center gap-2">
+                          <Switch
+                            aria-label={`Toggle ${acc.name}`}
+                            checked={acc.enabled}
+                            disabled={Boolean(busyToggle[acc.id])}
+                            onCheckedChange={(checked) => void toggleEnabled(acc, checked === true)}
+                          />
+                          {acc.enabled && !isMasque ? (
+                            <Badge variant="warning">Enroll required</Badge>
+                          ) : (
+                            <span className={cn("text-xs", acc.enabled ? "text-success" : "text-muted-foreground")}>
+                              {acc.enabled ? "Enabled" : "Disabled"}
+                            </span>
+                          )}
+                        </div>
                       </TableCell>
 
                       <TableCell className="text-right">
-                        {isOuter ? (
-                          <span className="text-xs text-muted-foreground">—</span>
-                        ) : (
-                          <div className="flex items-center justify-end gap-1">
-                            {needsEnrollment && (
-                              <Button
-                                size="xs"
-                                disabled={enrollingNow}
-                                onClick={() => setEnrolling(acc)}
-                              >
-                                {enrollingNow ? (
-                                  <Spinner data-icon="inline-start" />
-                                ) : (
-                                  <ArrowUpRightIcon data-icon="inline-start" />
-                                )}
-                                {isMasque ? "Retry pair" : "Migrate to MASQUE"}
-                              </Button>
-                            )}
+                        <div className="flex items-center justify-end gap-1">
+                          {!isMasque && (
+                            <Button
+                              size="xs"
+                              disabled={enrollingNow}
+                              onClick={() => setEnrolling(acc)}
+                            >
+                              {enrollingNow ? (
+                                <Spinner data-icon="inline-start" />
+                              ) : (
+                                <ArrowUpRightIcon data-icon="inline-start" />
+                              )}
+                              Migrate to MASQUE
+                            </Button>
+                          )}
 
-                            <Tooltip>
-                              <TooltipTrigger
-                                render={
-                                  <Button
-                                    variant="outline"
-                                    size="xs"
-                                    aria-label={`Check external IP for ${acc.name}`}
-                                    disabled={!acc.enabled || needsEnrollment || unavailable || checkingIP}
-                                    onClick={() => void runCheckIP(acc)}
-                                  />
-                                }
-                              >
-                                {checkingIP ? <Spinner data-icon="inline-start" /> : <GlobeIcon data-icon="inline-start" />}
-                                IP
-                              </TooltipTrigger>
-                              <TooltipContent>Probe exit IP via 1.1.1.1 trace</TooltipContent>
-                            </Tooltip>
+                          <Tooltip>
+                            <TooltipTrigger
+                              render={
+                                <Button
+                                  variant="outline"
+                                  size="xs"
+                                  aria-label={`Check external IP for ${acc.name}`}
+                                  disabled={!acc.enabled || !isMasque || checkingIP}
+                                  onClick={() => void runCheckIP(acc)}
+                                />
+                              }
+                            >
+                              {checkingIP ? <Spinner data-icon="inline-start" /> : <GlobeIcon data-icon="inline-start" />}
+                              IP
+                            </TooltipTrigger>
+                            <TooltipContent>Probe exit IP via 1.1.1.1 trace</TooltipContent>
+                          </Tooltip>
 
-                            <Tooltip>
-                              <TooltipTrigger
-                                render={
-                                  <Button
-                                    variant="ghost"
-                                    size="icon-xs"
-                                    aria-label={`Edit endpoint for ${acc.name}`}
-                                    onClick={() => setEditing(acc)}
-                                  />
-                                }
-                              >
-                                <PencilIcon />
-                              </TooltipTrigger>
-                              <TooltipContent>Edit endpoint &amp; SNI</TooltipContent>
-                            </Tooltip>
+                          <Tooltip>
+                            <TooltipTrigger
+                              render={
+                                <Button
+                                  variant="ghost"
+                                  size="icon-xs"
+                                  aria-label={`Edit endpoint for ${acc.name}`}
+                                  onClick={() => setEditing(acc)}
+                                />
+                              }
+                            >
+                              <PencilIcon />
+                            </TooltipTrigger>
+                            <TooltipContent>Edit endpoint &amp; SNI</TooltipContent>
+                          </Tooltip>
 
-                            <Tooltip>
-                              <TooltipTrigger
-                                render={
-                                  <Button
-                                    variant="ghost"
-                                    size="icon-xs"
-                                    aria-label={`Delete ${acc.name}`}
-                                    className="text-destructive hover:bg-destructive/10 hover:text-destructive"
-                                    onClick={() => setDeleting(acc)}
-                                  />
-                                }
-                              >
-                                <Trash2Icon />
-                              </TooltipTrigger>
-                              <TooltipContent>Delete account</TooltipContent>
-                            </Tooltip>
-                          </div>
-                        )}
+                          <Tooltip>
+                            <TooltipTrigger
+                              render={
+                                <Button
+                                  variant="ghost"
+                                  size="icon-xs"
+                                  aria-label={`Delete ${acc.name}`}
+                                  className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                                  onClick={() => setDeleting(acc)}
+                                />
+                              }
+                            >
+                              <Trash2Icon />
+                            </TooltipTrigger>
+                            <TooltipContent>Delete account</TooltipContent>
+                          </Tooltip>
+                        </div>
                       </TableCell>
                     </TableRow>
                   )
@@ -428,11 +449,11 @@ export function AccountsPage() {
             </Table>
           )}
         </CardContent>
+        {pager && <CardFooter>{pager}</CardFooter>}
       </Card>
 
       <AddAccountDialog open={addOpen} onOpenChange={setAddOpen} />
       <BatchAddDialog open={batchOpen} onOpenChange={setBatchOpen} />
-      <GoolPairDialog open={goolOpen} onOpenChange={setGoolOpen} />
       <EditEndpointDialog account={editing} onClose={() => setEditing(null)} />
 
       <AlertDialog open={enrolling !== null} onOpenChange={(open) => { if (!open) setEnrolling(null) }}>
@@ -440,7 +461,7 @@ export function AccountsPage() {
           <AlertDialogHeader>
             <AlertDialogTitle>Upgrade &ldquo;{enrolling?.name}&rdquo; to MASQUE?</AlertDialogTitle>
             <AlertDialogDescription>
-              Cloudflare will replace each remaining WireGuard key with a MASQUE key. The old WireGuard profiles will stop working. Gool pairs are migrated together. Retrying preserves nodes that already use MASQUE.
+              Cloudflare will replace this account’s WireGuard key with a MASQUE key. The old WireGuard profile will stop working.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -455,9 +476,7 @@ export function AccountsPage() {
           <AlertDialogHeader>
             <AlertDialogTitle>Delete account &ldquo;{deleting?.name}&rdquo;?</AlertDialogTitle>
             <AlertDialogDescription>
-              {deleting?.gool_outer_id
-                ? "This is a Gool inner account. Deleting it will also cascade-delete its paired outer tunnel account and attempt cleanup on Cloudflare."
-                : "This removes the account from your local pool and attempts best-effort cleanup on Cloudflare."}
+              This removes the account from your local pool and attempts to delete the device on Cloudflare.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
