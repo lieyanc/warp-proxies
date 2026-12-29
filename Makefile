@@ -36,7 +36,9 @@ build-linux-arm64: web
 build-windows: web
 	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o $(BINARY)-windows-amd64.exe .
 
-test: web test-go
+test: web
+	pnpm -C web test
+	$(MAKE) test-go
 
 test-go:
 	go test ./...
