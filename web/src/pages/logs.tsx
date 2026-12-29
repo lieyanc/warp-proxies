@@ -1,9 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from "react"
+import { memo, useEffect, useMemo, useRef, useState } from "react"
 import { toast } from "sonner"
 import { CopyIcon, PauseIcon, PlayIcon, SearchIcon, Trash2Icon } from "lucide-react"
 
 import { ApiError, copyText, request } from "@/lib/api"
-import { cn } from "@/lib/utils"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
@@ -16,8 +15,22 @@ type StreamStatus = "disconnected" | "connecting" | "connected" | "reconnecting"
 type LevelFilter = "all" | "error" | "warn" | "info" | "debug"
 
 const MAX_LINES = 2000
+const FLUSH_MS = 80
 
-function classifyLine(line: string): Exclude<LevelFilter, "all"> {
+type LogEntry = { id: number; text: string; level: Exclude<LevelFilter, "all"> }
+
+const levelColors = {
+  error: "text-destructive",
+  warn: "text-warning",
+  info: "text-foreground/90",
+  debug: "text-muted-foreground",
+}
+
+const LogLine = memo(function LogLine({ entry }: { entry: LogEntry }) {
+  return <div className={`break-all whitespace-pre-wrap ${levelColors[entry.level]}`}>{entry.text}</div>
+})
+
+function classifyLine(line: string): LogEntry["level"] {
   const lower = line.toLowerCase()
   if (lower.includes("level=error") || lower.includes(" error ")) return "error"
   if (lower.includes("level=warn") || lower.includes(" warn ")) return "warn"
@@ -26,7 +39,9 @@ function classifyLine(line: string): Exclude<LevelFilter, "all"> {
 }
 
 export function LogsPage() {
-  const [lines, setLines] = useState<string[]>([])
+  const [lines, setLines] = useState<LogEntry[]>([])
+  const pending = useRef<string[]>([])
+  const nextId = useRef(0)
   const [streamStatus, setStreamStatus] = useState<StreamStatus>("disconnected")
   const [connected, setConnected] = useState(true)
   const [autoScroll, setAutoScroll] = useState(true)
@@ -44,23 +59,42 @@ export function LogsPage() {
     const controller = new AbortController()
     const { signal } = controller
     let reconnect: ReturnType<typeof setTimeout>
+    let flushTimer: ReturnType<typeof setTimeout> | undefined
+
+    function flush() {
+      flushTimer = undefined
+      if (!pending.current.length || signal.aborted) return
+      const batch = pending.current.slice(-MAX_LINES).map((text) => ({
+        id: nextId.current++,
+        text,
+        level: classifyLine(text),
+      }))
+      pending.current = []
+      setLines((prev) => prev.slice(Math.max(0, prev.length + batch.length - MAX_LINES)).concat(batch))
+    }
 
     async function stream() {
       try {
         const res = await request("/api/logs", { signal })
+        if (signal.aborted) return
         if (!res.ok || !res.body) throw new Error("Log stream unavailable")
         setStreamStatus("connected")
         // The server replays the current buffer on every new subscription.
+        pending.current = []
         setLines([])
         const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
         let partial = ""
         while (!signal.aborted) {
           const { value, done } = await reader.read()
-          if (done) break
+          if (done || signal.aborted) break
           const batch = (partial + value).split("\n")
           partial = batch.pop() ?? ""
-          const messages = batch.filter((line) => line.startsWith("data: ")).map((line) => line.slice(6))
-          if (messages.length) setLines((prev) => [...prev, ...messages].slice(-MAX_LINES))
+          for (const line of batch) {
+            if (line.startsWith("data: ")) pending.current.push(line.slice(6))
+          }
+          // Bound queued data even if this tab's timers are throttled.
+          if (pending.current.length > 2 * MAX_LINES) pending.current = pending.current.slice(-MAX_LINES)
+          if (pending.current.length && flushTimer === undefined) flushTimer = setTimeout(flush, FLUSH_MS)
         }
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) return
@@ -74,16 +108,19 @@ export function LogsPage() {
     setStreamStatus("connecting")
     void stream()
     return () => {
-      controller.abort()
       clearTimeout(reconnect)
+      clearTimeout(flushTimer)
+      flush() // Keep the last batch when the user disconnects.
+      controller.abort()
     }
   }, [connected])
 
   const visibleLines = useMemo(() => {
     const q = filterText.trim().toLowerCase()
+    if (!q && level === "all") return lines
     return lines.filter((line) => {
-      if (level !== "all" && classifyLine(line) !== level) return false
-      if (q && !line.toLowerCase().includes(q)) return false
+      if (level !== "all" && line.level !== level) return false
+      if (q && !line.text.toLowerCase().includes(q)) return false
       return true
     })
   }, [lines, level, filterText])
@@ -94,10 +131,15 @@ export function LogsPage() {
     }
   }, [visibleLines, autoScroll])
 
+  function clearLines() {
+    pending.current = []
+    setLines([])
+  }
+
   async function copyVisible() {
     if (visibleLines.length === 0) return
     try {
-      await copyText(visibleLines.join("\n"))
+      await copyText(visibleLines.map((line) => line.text).join("\n"))
       toast.success(`Copied ${visibleLines.length} log line(s)`)
     } catch {
       toast.error("Failed to copy logs")
@@ -139,7 +181,7 @@ export function LogsPage() {
             <CopyIcon data-icon="inline-start" />
             Copy
           </Button>
-          <Button variant="ghost" size="sm" onClick={() => setLines([])} disabled={lines.length === 0}>
+          <Button variant="ghost" size="sm" onClick={clearLines} disabled={lines.length === 0}>
             <Trash2Icon data-icon="inline-start" />
             Clear
           </Button>
@@ -203,23 +245,7 @@ export function LogsPage() {
             </div>
           ) : (
             <div className="flex flex-col gap-0.5">
-              {visibleLines.map((line, i) => {
-                const kind = classifyLine(line)
-                return (
-                  <div
-                    key={i}
-                    className={cn(
-                      "break-all whitespace-pre-wrap",
-                      kind === "error" && "text-destructive",
-                      kind === "warn" && "text-warning",
-                      kind === "debug" && "text-muted-foreground",
-                      kind === "info" && "text-foreground/90"
-                    )}
-                  >
-                    {line}
-                  </div>
-                )
-              })}
+              {visibleLines.map((line) => <LogLine key={line.id} entry={line} />)}
             </div>
           )}
         </div>
